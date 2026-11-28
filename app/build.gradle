@@ -10,7 +10,7 @@ android {
         applicationId 'ru.lampadl'
         minSdk 28
         targetSdk 30
-        versionCode (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger() + 100
+        versionCode = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1') + 100
         versionName '1.0'
         ndk {
             abiFilters 'armeabi-v7a', 'arm64-v8a'
