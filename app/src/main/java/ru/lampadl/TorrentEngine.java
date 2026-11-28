@@ -134,6 +134,21 @@ public class TorrentEngine {
         }
         TorrentHandle th = ((TorrentAlert<?>) alert).handle();
         if (th == null || !th.isValid()) return;
+        if (t == AlertType.ADD_TORRENT) {
+            String key = keyFor(th);
+            boolean flagged;
+            synchronized (this) {
+                JSONObject e = key != null ? registry.optJSONObject(key) : null;
+                flagged = e != null && e.has("nospace");
+            }
+            if (flagged) {
+                th.unsetFlags(TorrentFlags.AUTO_MANAGED);
+                th.pause();
+            }
+        }
+        if (t == AlertType.METADATA_RECEIVED) {
+            checkSpace(th);
+        }
         if (t == AlertType.TORRENT_FINISHED) {
             // скачали — останавливаем раздачу, чтобы не грузить приставку
             th.unsetFlags(TorrentFlags.AUTO_MANAGED);
@@ -219,7 +234,10 @@ public class TorrentEngine {
                     out = startStop(args.optJSONArray("ids"), false);
                     break;
                 case "session-get":
-                    out = new JSONObject().put("download-dir", saveDir.getAbsolutePath()).put("version", "LampaDL 1.0");
+                    out = new JSONObject()
+                            .put("download-dir", saveDir.getAbsolutePath())
+                            .put("download-dir-free-space", saveDir.getUsableSpace())
+                            .put("version", "LampaDL 1.1");
                     break;
                 default:
                     throw new IllegalArgumentException("unknown method " + method);
@@ -250,9 +268,11 @@ public class TorrentEngine {
                 dup = registry.has(hash);
                 if (!dup) {
                     writeFile(new File(stateDir, hash + ".torrent"), data);
-                    registry.put(hash, new JSONObject()
+                    JSONObject entry = new JSONObject()
                             .put("name", ti.name())
-                            .put("added", System.currentTimeMillis()));
+                            .put("added", System.currentTimeMillis());
+                    if (ti.totalSize() + SPACE_MARGIN > saveDir.getUsableSpace()) entry.put("nospace", true);
+                    registry.put(hash, entry);
                     saveRegistry();
                 }
             }
@@ -346,6 +366,12 @@ public class TorrentEngine {
                     .put("rateDownload", 0)
                     .put("eta", -1)
                     .put("sizeWhenDone", 0)
+                    .put("downloadedEver", 0)
+                    .put("rateUpload", 0)
+                    .put("peersConnected", 0)
+                    .put("peersSendingToUs", 0)
+                    .put("seedsTotal", -1)
+                    .put("peersTotal", -1)
                     .put("files", new JSONArray());
         }
 
@@ -385,11 +411,23 @@ public class TorrentEngine {
                 .put("status", status)
                 .put("rateDownload", rate)
                 .put("eta", rate > 0 ? (wanted - done) / rate : -1)
-                .put("sizeWhenDone", wanted);
+                .put("sizeWhenDone", wanted)
+                .put("downloadedEver", done)
+                .put("rateUpload", st.uploadPayloadRate())
+                // подключено к нам: всего пиров и из них сидов
+                .put("peersConnected", st.numPeers())
+                .put("peersSendingToUs", st.numSeeds())
+                // известно в рое (по трекеру/DHT): сидов и личеров
+                .put("seedsTotal", st.numComplete() >= 0 ? st.numComplete() : st.listSeeds())
+                .put("peersTotal", st.numIncomplete() >= 0 ? st.numIncomplete() : Math.max(0, st.listPeers() - st.listSeeds()));
 
         ErrorCode ec = st.errorCode();
         if (ec != null && ec.isError()) {
             t.put("error", 3).put("errorString", ec.getMessage());
+        }
+        if (e.has("nospace") && paused) {
+            t.put("error", 3).put("errorString", "Не хватает места: нужно ещё "
+                    + Fmt.size(Math.max(0, wanted - done)) + ", свободно " + Fmt.size(saveDir.getUsableSpace()));
         }
 
         JSONArray files = new JSONArray();
@@ -439,8 +477,13 @@ public class TorrentEngine {
             TorrentHandle th = find(ids.optString(i));
             if (th == null) continue;
             if (start) {
+                synchronized (this) {
+                    JSONObject e = registry.optJSONObject(ids.optString(i).toLowerCase(Locale.US));
+                    if (e != null) e.remove("nospace");
+                }
                 th.setFlags(TorrentFlags.AUTO_MANAGED);
                 th.resume();
+                checkSpace(th);
             } else {
                 th.unsetFlags(TorrentFlags.AUTO_MANAGED);
                 th.pause();
@@ -448,6 +491,59 @@ public class TorrentEngine {
             th.saveResumeData(TorrentHandle.SAVE_INFO_DICT);
         }
         return new JSONObject();
+    }
+
+    /** Короткая сводка для уведомления: «Качается 2 · 45% · 3.2 МБ/с». */
+    public synchronized String summary() {
+        int active = 0, done = 0;
+        long wanted = 0, have = 0, rate = 0;
+        Iterator<String> it = registry.keys();
+        while (it.hasNext()) {
+            TorrentHandle th = find(it.next());
+            if (th == null) continue;
+            TorrentStatus st = th.status();
+            if (st.isFinished() || st.isSeeding()) {
+                done++;
+                continue;
+            }
+            if (th.getFlags().and_(TorrentFlags.PAUSED).non_zero()) continue;
+            active++;
+            wanted += st.totalWanted();
+            have += st.totalWantedDone();
+            rate += st.downloadPayloadRate();
+        }
+        if (active == 0) return done > 0 ? "Скачано: " + done + ". Активных загрузок нет" : "Загрузок нет";
+        int pct = wanted > 0 ? (int) (have * 100 / wanted) : 0;
+        return "Качается: " + active + " · " + pct + "% · " + Fmt.size(rate) + "/с";
+    }
+
+    private static final long SPACE_MARGIN = 200L * 1024 * 1024;
+
+    /** Если для докачки не хватает места — ставим на паузу и помечаем, чтобы Lampa это показала. */
+    private void checkSpace(TorrentHandle th) {
+        try {
+            TorrentStatus st = th.status();
+            if (!st.hasMetadata() || st.isFinished() || st.isSeeding()) return;
+            if (st.state() == TorrentStatus.State.CHECKING_FILES
+                    || st.state() == TorrentStatus.State.CHECKING_RESUME_DATA) return;
+            long need = st.totalWanted() - st.totalWantedDone();
+            long free = saveDir.getUsableSpace();
+            if (need + SPACE_MARGIN <= free) return;
+            th.unsetFlags(TorrentFlags.AUTO_MANAGED);
+            th.pause();
+            String key = keyFor(th);
+            if (key == null) return;
+            synchronized (this) {
+                JSONObject e = registry.optJSONObject(key);
+                if (e != null) {
+                    e.put("nospace", true);
+                    saveRegistry();
+                }
+            }
+            Log.w(TAG, "no space: need " + need + ", free " + free);
+        } catch (Throwable e) {
+            Log.e(TAG, "checkSpace", e);
+        }
     }
 
     /* ---------------- файлы ---------------- */

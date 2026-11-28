@@ -21,7 +21,8 @@ public class DownloadService extends Service {
     public static volatile boolean running;
     public static volatile String lastError;
 
-    private TorrentEngine engine;
+    public static volatile TorrentEngine engine;
+    private TorrentEngine engineRef;
     private HttpServer http;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -34,7 +35,7 @@ public class DownloadService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        startForeground(1, buildNotification());
+        startForeground(1, buildNotification("Запуск…"));
 
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LampaDL:download");
@@ -47,9 +48,11 @@ public class DownloadService extends Service {
 
         new Thread(() -> {
             try {
-                engine = new TorrentEngine(this);
-                engine.start();
-                http = new HttpServer(this, engine);
+                TorrentEngine en = new TorrentEngine(this);
+                en.start();
+                engineRef = en;
+                engine = en;
+                http = new HttpServer(this, en);
                 http.start();
                 running = true;
                 lastError = null;
@@ -63,10 +66,16 @@ public class DownloadService extends Service {
 
     private void startResumeSaver() {
         resumeSaver = new Thread(() -> {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            long tick = 0;
             while (!Thread.currentThread().isInterrupted()) {
                 try {
-                    Thread.sleep(120000);
-                    if (engine != null) engine.saveAllResume();
+                    Thread.sleep(5000);
+                    tick++;
+                    TorrentEngine e = engine;
+                    if (e == null) continue;
+                    nm.notify(1, buildNotification(e.summary()));
+                    if (tick % 24 == 0) e.saveAllResume();
                 } catch (InterruptedException e) {
                     return;
                 } catch (Throwable e) {
@@ -86,9 +95,10 @@ public class DownloadService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        engine = null;
         if (resumeSaver != null) resumeSaver.interrupt();
         final HttpServer h = http;
-        final TorrentEngine e = engine;
+        final TorrentEngine e = engineRef;
         new Thread(() -> {
             if (h != null) h.stop();
             if (e != null) e.stop();
@@ -103,7 +113,7 @@ public class DownloadService extends Service {
         return null;
     }
 
-    private Notification buildNotification() {
+    private Notification buildNotification(String text) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Загрузки", NotificationManager.IMPORTANCE_LOW));
         PendingIntent pi = PendingIntent.getActivity(this, 0,
@@ -111,7 +121,8 @@ public class DownloadService extends Service {
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("Lampa DL")
-                .setContentText("Сервер загрузок работает")
+                .setContentText(text)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();

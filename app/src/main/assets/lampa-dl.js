@@ -17,7 +17,8 @@
   var SAMPLE = /(^|[\/._ \-\[(])sample([\/._ \-\])]|$)/i;
   var KEY = 'lampa_dl_items';
   var FIELDS = ['id', 'hashString', 'name', 'percentDone', 'status', 'rateDownload', 'eta',
-    'sizeWhenDone', 'files', 'error', 'errorString', 'addedDate'];
+    'sizeWhenDone', 'files', 'error', 'errorString', 'addedDate', 'downloadedEver', 'rateUpload',
+    'peersConnected', 'peersSendingToUs', 'seedsTotal', 'peersTotal'];
   var ICON = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="currentColor" d="M12 16l-5-5h3V4h4v7h3l-5 5zm-7 2h14v2H5v-2z"/></svg>';
 
   var session = '';   // X-Transmission-Session-Id
@@ -59,7 +60,8 @@
     else if (t.status === 0) s = 'Пауза · ' + pct(t) + ' из ' + size(t.sizeWhenDone);
     else if (t.status === 1 || t.status === 2) s = 'Проверка файлов · ' + pct(t);
     else if (t.status === 3) s = 'В очереди · ' + pct(t);
-    else s = pct(t) + ' из ' + size(t.sizeWhenDone) + ' · ' + size(t.rateDownload) + '/с · осталось ' + eta(t.eta);
+    else s = pct(t) + ' из ' + size(t.sizeWhenDone) + ' · ' + size(t.rateDownload) + '/с · осталось ' + eta(t.eta) +
+      ' · сиды ' + (t.peersSendingToUs || 0) + (t.seedsTotal >= 0 ? '/' + t.seedsTotal : '');
     if (t.error) s += ' · ⚠ ' + t.errorString;
     return s;
   }
@@ -111,19 +113,108 @@
 
   /* ---------------- действия ---------------- */
 
+  var SPACE_MARGIN = 200 * 1024 * 1024;
+
   function addTorrent(el) {
     var link = el && (el.MagnetUri || el.Link);
     if (!link) return noty('У раздачи нет ссылки для скачивания');
     var act = Lampa.Activity.active();
     var movie = act && (act.movie || act.card) || null;
+    var need = parseInt(el.Size || el.size, 10) || 0;
 
+    // даём Lampa закрыть своё меню и вернуть управление списку раздач
+    setTimeout(function () {
+      var back = Lampa.Controller.enabled().name;
+      if (back === 'select' || back === 'modal') back = 'content';
+      ensureSpace(need, back, function () { doAdd(link, movie); });
+    }, 150);
+  }
+
+  function doAdd(link, movie) {
     rpc('torrent-add', { filename: link }).then(function (a) {
       var t = a['torrent-added'] || a['torrent-duplicate'];
       var m = loadMap();
-      m[t.hashString] = { name: t.name, card: movie ? pickCard(movie) : null, added: Date.now(), done: false };
+      if (!m[t.hashString]) m[t.hashString] = { name: t.name, card: movie ? pickCard(movie) : null, added: Date.now(), done: false };
       saveMap(m);
       noty(a['torrent-duplicate'] ? 'Эта раздача уже в загрузках' : 'Загрузка начата: ' + t.name);
       ensurePoll();
+    }).catch(fail);
+  }
+
+  function freeSpace() {
+    return rpc('session-get').then(function (a) { return a['download-dir-free-space']; });
+  }
+
+  /* Хватает ли места под раздачу размером need. Если нет — предлагаем почистить. */
+  function ensureSpace(need, back, go) {
+    if (!need) return go();
+    freeSpace().then(function (free) {
+      if (typeof free !== 'number' || need + SPACE_MARGIN <= free) return go();
+      cleanup(need, free, back, go);
+    }).catch(function () { go(); });
+  }
+
+  /*
+   * Окно очистки. need > 0 — не хватает места под новую раздачу (go — что делать дальше),
+   * need = 0 — ручная очистка из меню «Загрузки».
+   */
+  function cleanup(need, free, back, go) {
+    rpc('torrent-get', { fields: FIELDS }).then(function (a) {
+      var ts = a.torrents.slice().sort(function (x, y) {
+        return (isDone(y) - isDone(x)) || ((y.downloadedEver || 0) - (x.downloadedEver || 0));
+      });
+      var items = [];
+      ts.forEach(function (t) {
+        items.push({
+          title: '🗑 ' + t.name,
+          subtitle: 'занимает ' + size(t.downloadedEver) + (isDone(t) ? ' · скачано полностью' : ' · не докачано (' + pct(t) + ')'),
+          t: t
+        });
+      });
+      if (!ts.length) items.push({ title: 'Удалять нечего: загрузок нет', subtitle: 'Место занято другими файлами на флешке' });
+      if (need) {
+        items.push({ title: 'Всё равно скачать', subtitle: 'Загрузка встанет на паузу, если место закончится', force: true });
+        items.push({ title: 'Отмена', cancel: true });
+      }
+
+      Lampa.Select.show({
+        title: need
+          ? 'Не хватает места: нужно ' + size(need) + ', свободно ' + size(free)
+          : 'Свободно ' + size(free) + '. Что удалить?',
+        items: items,
+        onBack: function () {
+          if (need) Lampa.Controller.toggle(back);
+          else showDownloads(back);
+        },
+        onSelect: function (r) {
+          if (r.force) { Lampa.Controller.toggle(back); return go(); }
+          if (!r.t) {
+            if (need) Lampa.Controller.toggle(back);
+            else showDownloads(back);
+            return;
+          }
+          Lampa.Select.show({
+            title: 'Удалить «' + r.t.name + '» (' + size(r.t.downloadedEver) + ')?',
+            items: [{ title: 'Да, удалить', yes: true }, { title: 'Нет' }],
+            onBack: function () { cleanup(need, free, back, go); },
+            onSelect: function (c) {
+              if (!c.yes) return cleanup(need, free, back, go);
+              removeTorrent(r.t.id, r.t.hashString, function () {
+                // файлы удаляются в фоне — даём секунду и пересчитываем
+                setTimeout(function () {
+                  freeSpace().then(function (f) {
+                    if (need && need + SPACE_MARGIN <= f) {
+                      Lampa.Controller.toggle(back);
+                      noty('Места хватает — начинаю загрузку');
+                      go();
+                    } else cleanup(need, f, back, go);
+                  }).catch(fail);
+                }, 1500);
+              });
+            }
+          });
+        }
+      });
     }).catch(fail);
   }
 
@@ -230,18 +321,21 @@
 
   function showDownloads(back) {
     back = back || Lampa.Controller.enabled().name;
-    rpc('torrent-get', { fields: FIELDS }).then(function (a) {
+    Promise.all([rpc('torrent-get', { fields: FIELDS }), freeSpace().catch(function () { return null; })]).then(function (res) {
+      var a = res[0], free = res[1];
       var ts = a.torrents.sort(function (x, y) { return y.addedDate - x.addedDate; });
       var rows = [{ title: '↻ Обновить', refresh: true }];
+      if (ts.length) rows.push({ title: '🧹 Освободить место', subtitle: typeof free === 'number' ? 'Свободно ' + size(free) : '', clean: true, free: free });
       ts.forEach(function (t) { rows.push({ title: t.name, subtitle: statusText(t), t: t }); });
       if (!ts.length) rows.push({ title: 'Загрузок пока нет', subtitle: 'Долгое нажатие OK на раздаче → «Скачать на приставку»' });
 
       Lampa.Select.show({
-        title: 'Загрузки',
+        title: 'Загрузки' + (typeof free === 'number' ? ' · свободно ' + size(free) : ''),
         items: rows,
         onBack: function () { Lampa.Controller.toggle(back); },
         onSelect: function (r) {
           if (r.refresh) showDownloads(back);
+          else if (r.clean) cleanup(0, r.free || 0, back, function () {});
           else if (r.t) actions(r.t, back);
           else Lampa.Controller.toggle(back);
         }
@@ -249,11 +343,149 @@
     }).catch(function (e) { fail(e); });
   }
 
+  /* Подробности с живым обновлением каждые 2 секунды + управление */
+  function details(t, back) {
+    var BTN = 'display:inline-block;margin:1em 0.6em 0 0;padding:0.5em 1em;border-radius:0.3em;background:rgba(255,255,255,0.1)';
+    var html = $('<div class="lampa-dl-info" style="padding:0.5em 0;line-height:1.6;font-size:1.2em"></div>');
+    var nameEl = $('<div style="font-weight:bold;margin-bottom:0.6em;word-break:break-word"></div>');
+    var barWrap = $('<div style="height:0.7em;background:rgba(255,255,255,0.15);border-radius:0.35em;overflow:hidden;margin-bottom:0.8em"></div>');
+    var bar = $('<div style="height:100%;width:0;background:#4caf50;transition:width 0.5s"></div>');
+    var table = $('<div></div>');
+    var hint = $('<div style="margin-top:0.6em;color:#ffb74d"></div>');
+    var buttons = $('<div></div>');
+    var btnMain = $('<div class="selector" style="' + BTN + '"></div>');
+    var btnDel = $('<div class="selector" style="' + BTN + '">🗑 Удалить</div>');
+    var btnClose = $('<div class="selector" style="' + BTN + '">Закрыть</div>');
+    barWrap.append(bar);
+    buttons.append(btnMain).append(btnDel).append(btnClose);
+    html.append(nameEl).append(barWrap).append(table).append(hint).append(buttons);
+
+    var stalledSince = 0;
+
+    function row(label, value) {
+      return '<div style="display:flex;justify-content:space-between;gap:1em"><span style="opacity:0.6">' +
+        label + '</span><span style="text-align:right">' + value + '</span></div>';
+    }
+    function render(x) {
+      var done = isDone(x);
+      var paused = x.status === 0;
+      var st = done ? 'Готово' : paused ? 'Пауза' : (x.status === 1 || x.status === 2) ? 'Проверка / получение данных' :
+        x.status === 3 ? 'В очереди' : 'Загрузка';
+      nameEl.text(x.name);
+      bar.css({ width: Math.min(100, x.percentDone * 100) + '%', background: done ? '#4caf50' : paused ? '#9e9e9e' : '#2196f3' });
+      var rows = [
+        row('Состояние', st),
+        row('Готово', pct(x) + ' — ' + size(x.downloadedEver) + ' из ' + size(x.sizeWhenDone))
+      ];
+      if (!done) {
+        rows.push(row('Скорость', '↓ ' + size(x.rateDownload) + '/с   ↑ ' + size(x.rateUpload) + '/с'));
+        rows.push(row('Осталось', eta(x.eta)));
+        rows.push(row('Сиды', (x.peersSendingToUs || 0) + ' подключено' + (x.seedsTotal >= 0 ? ' из ' + x.seedsTotal : '')));
+        rows.push(row('Пиры', (x.peersConnected || 0) + ' подключено' + (x.peersTotal >= 0 ? ', личеров в рое ' + x.peersTotal : '')));
+      }
+      if (x.error) rows.push(row('Ошибка', '⚠ ' + x.errorString));
+      table.html(rows.join(''));
+
+      // подсказка, если загрузка «встала»
+      var idle = !done && !paused && !x.rateDownload;
+      if (idle) { if (!stalledSince) stalledSince = Date.now(); } else stalledSince = 0;
+      if (idle && Date.now() - stalledSince > 60000) {
+        hint.text(x.peersSendingToUs ? 'Скорость нулевая больше минуты. Можно подождать или удалить и выбрать другую раздачу.'
+          : 'Нет подключённых сидов. Если так и останется — удалите и выберите раздачу, где больше сидов.');
+      } else hint.text('');
+
+      btnMain.text(done ? '▶ Смотреть' : paused ? '⏵ Продолжить' : '⏸ Пауза');
+    }
+    render(t);
+
+    var timer = setInterval(update, 2000);
+    function update() {
+      return rpc('torrent-get', { fields: FIELDS, ids: [t.id] }).then(function (a) {
+        if (a.torrents[0]) { t = a.torrents[0]; render(t); }
+      }).catch(function () {});
+    }
+    function stopTimer() { clearInterval(timer); timer = null; }
+
+    function exit() {
+      stopTimer();
+      Lampa.Modal.close();
+      actions(t, back);
+    }
+
+    btnClose.on('hover:enter', exit);
+
+    btnMain.on('hover:enter', function () {
+      if (isDone(t)) {
+        stopTimer();
+        Lampa.Modal.close();
+        return choose(t, back);
+      }
+      rpc(t.status === 0 ? 'torrent-start' : 'torrent-stop', { ids: [t.id] }).then(update).catch(fail);
+    });
+
+    btnDel.on('hover:enter', function () {
+      stopTimer();
+      Lampa.Modal.close();
+      var info = loadMap()[t.hashString];
+      Lampa.Select.show({
+        title: 'Удалить «' + t.name + '» вместе с файлами?',
+        items: [
+          { title: 'Да, удалить', subtitle: 'Будет освобождено ' + size(t.downloadedEver), yes: true },
+          { title: 'Нет' }
+        ],
+        onBack: function () { details(t, back); },
+        onSelect: function (c) {
+          if (!c.yes) return details(t, back);
+          removeTorrent(t.id, t.hashString, function () { afterDelete(info && info.card, back); });
+        }
+      });
+    });
+
+    Lampa.Modal.open({ title: 'Загрузка', html: html, size: 'medium', onBack: exit });
+  }
+
+  /* После удаления — предложить сразу выбрать другую раздачу этого же фильма */
+  function afterDelete(card, back) {
+    if (!card) { Lampa.Controller.toggle(back); return; }
+    Lampa.Select.show({
+      title: 'Удалено. Что дальше?',
+      items: [
+        { title: '🔎 Выбрать другую раздачу', subtitle: card.title || card.name, find: true },
+        { title: 'Готово' }
+      ],
+      onBack: function () { Lampa.Controller.toggle(back); },
+      onSelect: function (a) {
+        if (!a.find) return Lampa.Controller.toggle(back);
+        openTorrents(card, back);
+      }
+    });
+  }
+
+  function openTorrents(card, back) {
+    var title = card.title || card.name || '';
+    var orig = card.original_title || card.original_name || '';
+    try {
+      Lampa.Controller.toggle(back);
+      Lampa.Activity.push({
+        url: '',
+        title: 'Торренты',
+        component: 'torrents',
+        search: title,
+        search_one: title,
+        search_two: orig,
+        movie: card,
+        page: 1
+      });
+    } catch (e) {
+      noty('Откройте карточку фильма и нажмите «Торренты»');
+    }
+  }
+
   function actions(t, back) {
     var info = loadMap()[t.hashString];
     var items = [];
     if (isDone(t)) items.push({ title: '▶ Смотреть', play: true });
-    else items.push({ title: 'Ещё скачивается', subtitle: statusText(t), refresh: true });
+    items.push({ title: '📊 Подробности', subtitle: statusText(t), info: true });
     if (info && info.card) items.push({ title: 'Открыть карточку', card: true });
     items.push(t.status === 0 ? { title: 'Продолжить загрузку', start: true } : { title: 'Приостановить', stop: true });
     items.push({ title: 'Удалить вместе с файлами', del: true });
@@ -264,6 +496,7 @@
       onBack: function () { showDownloads(back); },
       onSelect: function (a) {
         if (a.play) choose(t, back);
+        else if (a.info) details(t, back);
         else if (a.card) {
           Lampa.Controller.toggle(back);
           Lampa.Activity.push({ url: '', component: 'full', id: info.card.id, method: info.card.method, card: info.card, source: info.card.source });
@@ -296,7 +529,7 @@
       }
       if (ts.length === 1) {
         if (isDone(ts[0])) return choose(ts[0], back);
-        return noty(ts[0].name + ': ' + statusText(ts[0]));
+        return details(ts[0], back);
       }
       Lampa.Select.show({
         title: 'Скачанные раздачи',
@@ -353,7 +586,7 @@
       if (!box.length) box = root.find('.full-start__buttons');
       if (!box.length || box.find('.lampa-dl-btn').length) return;
 
-      var btn = $('<div class="full-start__button selector lampa-dl-btn">' + ICON + '<span>Скачано</span></div>');
+      var btn = $('<div class="full-start__button selector lampa-dl-btn">' + ICON + '<span>Загрузка</span></div>');
       btn.on('hover:enter', function () { fromCard(hashes); });
       box.append(btn);
     });
