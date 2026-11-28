@@ -37,6 +37,17 @@
     noty('Lampa DL: нет связи с приложением Lampa DL (оно запущено?) — ' + (err && err.message ? err.message : err));
   }
 
+  function addStyle() {
+    if (document.getElementById('lampa-dl-style')) return;
+    var st = document.createElement('style');
+    st.id = 'lampa-dl-style';
+    st.textContent =
+      '.lampa-dl-btn2{display:inline-block;margin:1em 0.6em 0 0;padding:0.5em 1em;border-radius:0.3em;' +
+      'background:rgba(255,255,255,0.1);border:0.15em solid transparent}' +
+      '.lampa-dl-btn2.focus{background:#fff;color:#000;border-color:#4caf50}';
+    document.head.appendChild(st);
+  }
+
   function loadMap() { try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { return {}; } }
   function saveMap(m) { try { localStorage.setItem(KEY, JSON.stringify(m)); } catch (e) {} }
 
@@ -136,6 +147,7 @@
       var m = loadMap();
       if (!m[t.hashString]) m[t.hashString] = { name: t.name, card: movie ? pickCard(movie) : null, added: Date.now(), done: false };
       saveMap(m);
+      refreshCards();
       noty(a['torrent-duplicate'] ? 'Эта раздача уже в загрузках' : 'Загрузка начата: ' + t.name);
       ensurePoll();
     }).catch(fail);
@@ -345,7 +357,7 @@
 
   /* Подробности с живым обновлением каждые 2 секунды + управление */
   function details(t, back) {
-    var BTN = 'display:inline-block;margin:1em 0.6em 0 0;padding:0.5em 1em;border-radius:0.3em;background:rgba(255,255,255,0.1)';
+    addStyle();
     var html = $('<div class="lampa-dl-info" style="padding:0.5em 0;line-height:1.6;font-size:1.2em"></div>');
     var nameEl = $('<div style="font-weight:bold;margin-bottom:0.6em;word-break:break-word"></div>');
     var barWrap = $('<div style="height:0.7em;background:rgba(255,255,255,0.15);border-radius:0.35em;overflow:hidden;margin-bottom:0.8em"></div>');
@@ -353,9 +365,9 @@
     var table = $('<div></div>');
     var hint = $('<div style="margin-top:0.6em;color:#ffb74d"></div>');
     var buttons = $('<div></div>');
-    var btnMain = $('<div class="selector" style="' + BTN + '"></div>');
-    var btnDel = $('<div class="selector" style="' + BTN + '">🗑 Удалить</div>');
-    var btnClose = $('<div class="selector" style="' + BTN + '">Закрыть</div>');
+    var btnMain = $('<div class="selector lampa-dl-btn2"></div>');
+    var btnDel = $('<div class="selector lampa-dl-btn2">🗑 Удалить</div>');
+    var btnClose = $('<div class="selector lampa-dl-btn2">Закрыть</div>');
     barWrap.append(bar);
     buttons.append(btnMain).append(btnDel).append(btnClose);
     html.append(nameEl).append(barWrap).append(table).append(hint).append(buttons);
@@ -574,21 +586,33 @@
     });
   }
 
+  function injectBtn(root, movieId) {
+    var m = loadMap();
+    var hashes = Object.keys(m).filter(function (h) { return m[h].card && m[h].card.id == movieId; });
+    if (!hashes.length) return;
+    var box = root.find('.full-start-new__buttons');
+    if (!box.length) box = root.find('.full-start__buttons');
+    if (!box.length || box.find('.lampa-dl-btn').length) return;
+    var btn = $('<div class="full-start__button selector lampa-dl-btn">' + ICON + '<span>Загрузка</span></div>');
+    btn.on('hover:enter', function () { fromCard(hashes); });
+    box.append(btn);
+  }
+
+  function refreshCards() {
+    var act = Lampa.Activity.active && Lampa.Activity.active();
+    if (!act || act.component !== 'full' || !act.activity) return;
+    var movieId = act.card && act.card.id || act.id;
+    if (movieId) injectBtn(act.activity.render(), movieId);
+  }
+
   function hookCard() {
     Lampa.Listener.follow('full', function (e) {
       if (e.type !== 'complite' || !e.data || !e.data.movie) return;
-      var movie = e.data.movie, m = loadMap();
-      var hashes = Object.keys(m).filter(function (h) { return m[h].card && m[h].card.id == movie.id; });
-      if (!hashes.length) return;
-
-      var root = e.object.activity.render();
-      var box = root.find('.full-start-new__buttons');
-      if (!box.length) box = root.find('.full-start__buttons');
-      if (!box.length || box.find('.lampa-dl-btn').length) return;
-
-      var btn = $('<div class="full-start__button selector lampa-dl-btn">' + ICON + '<span>Загрузка</span></div>');
-      btn.on('hover:enter', function () { fromCard(hashes); });
-      box.append(btn);
+      injectBtn(e.object.activity.render(), e.data.movie.id);
+    });
+    Lampa.Listener.follow('activity', function (e) {
+      if (e.type !== 'start' && e.type !== 'archive') return;
+      setTimeout(refreshCards, 300);
     });
   }
 
