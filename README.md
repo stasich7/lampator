@@ -10,3 +10,4 @@
 ## Сборка
 APK собирается автоматически в GitHub Actions (вкладка **Actions** → последний запуск → **Artifacts** → `LampaDL-apk`).
 # lampator
+# lampator
