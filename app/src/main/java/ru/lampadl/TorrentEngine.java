@@ -1,0 +1,536 @@
+package ru.lampadl;
+
+import android.content.Context;
+import android.os.Environment;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.libtorrent4j.AddTorrentParams;
+import org.libtorrent4j.AlertListener;
+import org.libtorrent4j.ErrorCode;
+import org.libtorrent4j.FileStorage;
+import org.libtorrent4j.InfoHash;
+import org.libtorrent4j.SessionHandle;
+import org.libtorrent4j.SessionManager;
+import org.libtorrent4j.Sha1Hash;
+import org.libtorrent4j.TorrentFlags;
+import org.libtorrent4j.TorrentHandle;
+import org.libtorrent4j.TorrentInfo;
+import org.libtorrent4j.TorrentStatus;
+import org.libtorrent4j.Vectors;
+import org.libtorrent4j.alerts.Alert;
+import org.libtorrent4j.alerts.AlertType;
+import org.libtorrent4j.alerts.SaveResumeDataAlert;
+import org.libtorrent4j.alerts.TorrentAlert;
+import org.libtorrent4j.swig.add_torrent_params;
+import org.libtorrent4j.swig.error_code;
+import org.libtorrent4j.swig.libtorrent;
+import org.libtorrent4j.swig.torrent_flags_t;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.file.Files;
+import java.util.Iterator;
+import java.util.Locale;
+
+/**
+ * Торрент-движок (libtorrent) + реестр загрузок.
+ * Отвечает на команды в стиле Transmission RPC, чтобы плагин Lampa работал без изменений.
+ */
+public class TorrentEngine {
+
+    private static final String TAG = "LampaDL";
+
+    private final SessionManager sm = new SessionManager();
+    private final File saveDir;
+    private final File stateDir;
+    private final File registryFile;
+    private JSONObject registry;
+
+    public TorrentEngine(Context ctx) {
+        saveDir = pickSaveDir(ctx);
+        stateDir = new File(ctx.getFilesDir(), "state");
+        //noinspection ResultOfMethodCallIgnored
+        stateDir.mkdirs();
+        //noinspection ResultOfMethodCallIgnored
+        saveDir.mkdirs();
+        registryFile = new File(ctx.getFilesDir(), "registry.json");
+        registry = loadRegistry();
+    }
+
+    /** Папка загрузок: флешка (папка приложения на ней), иначе внутренняя память. */
+    public static File pickSaveDir(Context ctx) {
+        File[] dirs = ctx.getExternalFilesDirs(null);
+        if (dirs != null) {
+            for (File d : dirs) {
+                if (d == null) continue;
+                try {
+                    if (Environment.isExternalStorageRemovable(d)
+                            && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(d))) {
+                        return new File(d, "LampaDL");
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        File ext = ctx.getExternalFilesDir(null);
+        return new File(ext != null ? ext : ctx.getFilesDir(), "LampaDL");
+    }
+
+    public File getSaveDir() {
+        return saveDir;
+    }
+
+    /* ---------------- запуск ---------------- */
+
+    public void start() {
+        sm.addListener(new AlertListener() {
+            @Override
+            public int[] types() {
+                return new int[]{
+                        AlertType.ADD_TORRENT.swig(),
+                        AlertType.METADATA_RECEIVED.swig(),
+                        AlertType.TORRENT_FINISHED.swig(),
+                        AlertType.SAVE_RESUME_DATA.swig()
+                };
+            }
+
+            @Override
+            public void alert(Alert<?> alert) {
+                try {
+                    onAlert(alert);
+                } catch (Throwable e) {
+                    Log.e(TAG, "alert", e);
+                }
+            }
+        });
+        sm.start();
+        restore();
+    }
+
+    public void stop() {
+        try {
+            saveAllResume();
+            Thread.sleep(500);
+        } catch (Throwable ignored) {
+        }
+        sm.stop();
+    }
+
+    private void onAlert(Alert<?> alert) {
+        AlertType t = alert.type();
+        if (t == AlertType.SAVE_RESUME_DATA) {
+            SaveResumeDataAlert a = (SaveResumeDataAlert) alert;
+            String hash = keyFor(a.handle());
+            if (hash == null) return; // уже удалён
+            byte[] data = AddTorrentParams.writeResumeDataBuf(a.params());
+            writeFile(new File(stateDir, hash + ".resume"), data);
+            return;
+        }
+        TorrentHandle th = ((TorrentAlert<?>) alert).handle();
+        if (th == null || !th.isValid()) return;
+        if (t == AlertType.TORRENT_FINISHED) {
+            // скачали — останавливаем раздачу, чтобы не грузить приставку
+            th.unsetFlags(TorrentFlags.AUTO_MANAGED);
+            th.pause();
+            synchronized (this) {
+                String key = keyFor(th);
+                JSONObject e = key != null ? registry.optJSONObject(key) : null;
+                if (e != null) {
+                    try {
+                        e.put("done", true);
+                    } catch (Exception ignored) {
+                    }
+                    saveRegistry();
+                }
+            }
+        }
+        th.saveResumeData(TorrentHandle.SAVE_INFO_DICT);
+    }
+
+    /** Возвращает загрузки после перезапуска приложения. */
+    private synchronized void restore() {
+        Iterator<String> it = registry.keys();
+        while (it.hasNext()) {
+            String hash = it.next();
+            JSONObject e = registry.optJSONObject(hash);
+            try {
+                File resume = new File(stateDir, hash + ".resume");
+                if (resume.exists()) {
+                    error_code ec = new error_code();
+                    add_torrent_params p = libtorrent.read_resume_data_ex(
+                            Vectors.bytes2byte_vector(Files.readAllBytes(resume.toPath())), ec);
+                    if (ec.value() == 0) {
+                        p.setSave_path(saveDir.getAbsolutePath());
+                        sm.swig().async_add_torrent(p);
+                        continue;
+                    }
+                }
+                File tf = new File(stateDir, hash + ".torrent");
+                if (tf.exists()) {
+                    sm.download(new TorrentInfo(tf), saveDir);
+                } else if (e != null && e.optString("magnet").length() > 0) {
+                    sm.download(e.optString("magnet"), saveDir, new torrent_flags_t());
+                }
+            } catch (Throwable ex) {
+                Log.e(TAG, "restore " + hash, ex);
+            }
+        }
+    }
+
+    public void saveAllResume() {
+        synchronized (this) {
+            Iterator<String> it = registry.keys();
+            while (it.hasNext()) {
+                TorrentHandle th = find(it.next());
+                if (th != null && th.needSaveResumeData()) th.saveResumeData(TorrentHandle.SAVE_INFO_DICT);
+            }
+        }
+    }
+
+    /* ---------------- RPC ---------------- */
+
+    public JSONObject rpc(JSONObject req) {
+        JSONObject res = new JSONObject();
+        try {
+            String method = req.optString("method");
+            JSONObject args = req.optJSONObject("arguments");
+            if (args == null) args = new JSONObject();
+            JSONObject out;
+            switch (method) {
+                case "torrent-add":
+                    out = add(args.optString("filename"));
+                    break;
+                case "torrent-get":
+                    out = get(args.optJSONArray("ids"));
+                    break;
+                case "torrent-remove":
+                    out = remove(args.optJSONArray("ids"), args.optBoolean("delete-local-data", false));
+                    break;
+                case "torrent-start":
+                    out = startStop(args.optJSONArray("ids"), true);
+                    break;
+                case "torrent-stop":
+                    out = startStop(args.optJSONArray("ids"), false);
+                    break;
+                case "session-get":
+                    out = new JSONObject().put("download-dir", saveDir.getAbsolutePath()).put("version", "LampaDL 1.0");
+                    break;
+                default:
+                    throw new IllegalArgumentException("unknown method " + method);
+            }
+            res.put("result", "success");
+            res.put("arguments", out);
+        } catch (Throwable e) {
+            Log.e(TAG, "rpc", e);
+            try {
+                res.put("result", e.getMessage() != null ? e.getMessage() : e.toString());
+            } catch (Exception ignored) {
+            }
+        }
+        return res;
+    }
+
+    private JSONObject add(String link) throws Exception {
+        if (link == null || link.isEmpty()) throw new IllegalArgumentException("пустая ссылка");
+
+        if (!link.toLowerCase(Locale.US).startsWith("magnet:")) {
+            Object got = fetch(link, 0);
+            if (got instanceof String) return add((String) got); // редирект на magnet
+            byte[] data = (byte[]) got;
+            TorrentInfo ti = new TorrentInfo(data);
+            String hash = keyOf(ti.infoHashes());
+            boolean dup;
+            synchronized (this) {
+                dup = registry.has(hash);
+                if (!dup) {
+                    writeFile(new File(stateDir, hash + ".torrent"), data);
+                    registry.put(hash, new JSONObject()
+                            .put("name", ti.name())
+                            .put("added", System.currentTimeMillis()));
+                    saveRegistry();
+                }
+            }
+            if (!dup || find(hash) == null) sm.download(ti, saveDir);
+            return added(hash, ti.name(), dup);
+        }
+
+        AddTorrentParams p = AddTorrentParams.parseMagnetUri(link);
+        String hash = keyOf(p.getInfoHashes());
+        String name = p.getName();
+        if (name == null || name.isEmpty()) name = hash;
+        boolean dup;
+        synchronized (this) {
+            dup = registry.has(hash);
+            if (!dup) {
+                registry.put(hash, new JSONObject()
+                        .put("name", name)
+                        .put("magnet", link)
+                        .put("added", System.currentTimeMillis()));
+                saveRegistry();
+            }
+        }
+        if (!dup || find(hash) == null) sm.download(link, saveDir, new torrent_flags_t());
+        return added(hash, name, dup);
+    }
+
+    private static String keyOf(InfoHash ih) {
+        return (ih.hasV1() ? ih.getV1() : ih.getBest()).toHex();
+    }
+
+    private static JSONObject added(String hash, String name, boolean dup) throws Exception {
+        JSONObject t = new JSONObject().put("id", hash).put("hashString", hash).put("name", name);
+        return new JSONObject().put(dup ? "torrent-duplicate" : "torrent-added", t);
+    }
+
+    /** Скачивает .torrent по ссылке. Возвращает byte[] или String с magnet-ссылкой. */
+    private Object fetch(String link, int depth) throws Exception {
+        if (depth > 5) throw new IllegalStateException("слишком много перенаправлений");
+        HttpURLConnection c = (HttpURLConnection) new URL(link).openConnection();
+        c.setInstanceFollowRedirects(false);
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", "LampaDL/1.0");
+        int code = c.getResponseCode();
+        if (code >= 300 && code < 400) {
+            String loc = c.getHeaderField("Location");
+            c.disconnect();
+            if (loc == null) throw new IllegalStateException("пустое перенаправление");
+            if (loc.toLowerCase(Locale.US).startsWith("magnet:")) return loc;
+            return fetch(new URL(new URL(link), loc).toString(), depth + 1);
+        }
+        if (code != 200) throw new IllegalStateException("не удалось скачать .torrent: HTTP " + code);
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 20 * 1024 * 1024) throw new IllegalStateException(".torrent слишком большой");
+            }
+            return bos.toByteArray();
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private synchronized JSONObject get(JSONArray ids) throws Exception {
+        JSONArray list = new JSONArray();
+        Iterator<String> it = registry.keys();
+        while (it.hasNext()) {
+            String hash = it.next();
+            if (ids != null && !contains(ids, hash)) continue;
+            list.put(describe(hash, registry.getJSONObject(hash)));
+        }
+        return new JSONObject().put("torrents", list);
+    }
+
+    private JSONObject describe(String hash, JSONObject e) throws Exception {
+        JSONObject t = new JSONObject()
+                .put("id", hash)
+                .put("hashString", hash)
+                .put("addedDate", e.optLong("added") / 1000)
+                .put("error", 0)
+                .put("errorString", "");
+
+        TorrentHandle th = find(hash);
+        if (th == null) {
+            return t.put("name", e.optString("name", hash))
+                    .put("percentDone", e.optBoolean("done") ? 1 : 0)
+                    .put("status", 2)
+                    .put("rateDownload", 0)
+                    .put("eta", -1)
+                    .put("sizeWhenDone", 0)
+                    .put("files", new JSONArray());
+        }
+
+        TorrentStatus st = th.status();
+        String name = st.name();
+        if (name == null || name.isEmpty()) name = e.optString("name", hash);
+        if (st.hasMetadata() && !name.equals(e.optString("name"))) {
+            e.put("name", name);
+            saveRegistry();
+        }
+
+        long wanted = st.totalWanted();
+        long done = st.totalWantedDone();
+        boolean finished = st.isFinished() || st.isSeeding();
+        double pct = finished ? 1.0 : (wanted > 0 ? (double) done / wanted : 0);
+        if (!finished && pct >= 1.0) pct = 0.999;
+        int rate = st.downloadPayloadRate();
+
+        boolean paused = th.getFlags().and_(TorrentFlags.PAUSED).non_zero();
+        int status;
+        switch (st.state()) {
+            case CHECKING_FILES:
+            case CHECKING_RESUME_DATA:
+                status = 2;
+                break;
+            case FINISHED:
+            case SEEDING:
+                status = 6;
+                break;
+            default:
+                status = 4;
+        }
+        if (paused) status = 0;
+
+        t.put("name", name)
+                .put("percentDone", pct)
+                .put("status", status)
+                .put("rateDownload", rate)
+                .put("eta", rate > 0 ? (wanted - done) / rate : -1)
+                .put("sizeWhenDone", wanted);
+
+        ErrorCode ec = st.errorCode();
+        if (ec != null && ec.isError()) {
+            t.put("error", 3).put("errorString", ec.getMessage());
+        }
+
+        JSONArray files = new JSONArray();
+        TorrentInfo ti = th.torrentFile();
+        if (ti != null && ti.isValid()) {
+            FileStorage fs = ti.files();
+            long[] prog = th.fileProgress(TorrentHandle.PIECE_GRANULARITY);
+            for (int i = 0; i < fs.numFiles(); i++) {
+                files.put(new JSONObject()
+                        .put("name", fs.filePath(i))
+                        .put("length", fs.fileSize(i))
+                        .put("bytesCompleted", prog != null && i < prog.length ? prog[i] : 0));
+            }
+        }
+        t.put("files", files);
+        return t;
+    }
+
+    private JSONObject remove(JSONArray ids, boolean deleteData) throws Exception {
+        if (ids == null) return new JSONObject();
+        for (int i = 0; i < ids.length(); i++) {
+            String hash = ids.optString(i).toLowerCase(Locale.US);
+            String name;
+            synchronized (this) {
+                JSONObject e = registry.optJSONObject(hash);
+                name = e != null ? e.optString("name") : "";
+                registry.remove(hash);
+                saveRegistry();
+            }
+            new File(stateDir, hash + ".resume").delete();
+            new File(stateDir, hash + ".torrent").delete();
+
+            TorrentHandle th = find(hash);
+            if (th != null) {
+                if (deleteData) sm.remove(th, SessionHandle.DELETE_FILES);
+                else sm.remove(th);
+            } else if (deleteData && name.length() > 0 && !name.contains("..") && !name.contains("/")) {
+                deleteRecursive(new File(saveDir, name));
+            }
+        }
+        return new JSONObject();
+    }
+
+    private JSONObject startStop(JSONArray ids, boolean start) {
+        if (ids == null) return new JSONObject();
+        for (int i = 0; i < ids.length(); i++) {
+            TorrentHandle th = find(ids.optString(i));
+            if (th == null) continue;
+            if (start) {
+                th.setFlags(TorrentFlags.AUTO_MANAGED);
+                th.resume();
+            } else {
+                th.unsetFlags(TorrentFlags.AUTO_MANAGED);
+                th.pause();
+            }
+            th.saveResumeData(TorrentHandle.SAVE_INFO_DICT);
+        }
+        return new JSONObject();
+    }
+
+    /* ---------------- файлы ---------------- */
+
+    /** Безопасно превращает путь из URL в файл внутри папки загрузок. */
+    public File resolveFile(String relative) {
+        try {
+            File f = new File(saveDir, relative).getCanonicalFile();
+            String root = saveDir.getCanonicalPath() + File.separator;
+            if (!f.getPath().startsWith(root) || !f.isFile()) return null;
+            return f;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /* ---------------- служебное ---------------- */
+
+    /** Ключ реестра для торрента (v1-хэш или «лучший» хэш, как его записали при добавлении). */
+    private synchronized String keyFor(TorrentHandle th) {
+        try {
+            InfoHash ih = new InfoHash(th.swig().info_hashes());
+            String v1 = ih.getV1().toHex();
+            if (registry.has(v1)) return v1;
+            String best = ih.getBest().toHex();
+            if (registry.has(best)) return best;
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private TorrentHandle find(String hash) {
+        try {
+            return sm.find(Sha1Hash.parseHex(hash.toLowerCase(Locale.US)));
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static boolean contains(JSONArray arr, String hash) {
+        for (int i = 0; i < arr.length(); i++) {
+            if (hash.equalsIgnoreCase(arr.optString(i))) return true;
+        }
+        return false;
+    }
+
+    private JSONObject loadRegistry() {
+        try {
+            if (registryFile.exists()) {
+                return new JSONObject(new String(Files.readAllBytes(registryFile.toPath()), "UTF-8"));
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "registry", e);
+        }
+        return new JSONObject();
+    }
+
+    private synchronized void saveRegistry() {
+        try {
+            writeFile(registryFile, registry.toString().getBytes("UTF-8"));
+        } catch (Exception e) {
+            Log.e(TAG, "save registry", e);
+        }
+    }
+
+    private static void writeFile(File f, byte[] data) {
+        File tmp = new File(f.getPath() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(data);
+        } catch (Exception e) {
+            Log.e(TAG, "write " + f, e);
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        tmp.renameTo(f);
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRecursive(k);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+}
