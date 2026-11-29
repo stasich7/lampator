@@ -25,6 +25,13 @@ public class MainActivity extends Activity {
 
     private TextView status;
     private TextView list;
+    private TextView upd;
+    private Button updBtn;
+    private Updater.Info pending;
+    private boolean busy;
+    private volatile boolean showLog;
+    private Thread renderThread;
+    private volatile String renderResult;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private HandlerThread worker;
     private Handler bg;
@@ -58,9 +65,22 @@ public class MainActivity extends Activity {
             stopService(new Intent(this, DownloadService.class));
             finish();
         });
+        updBtn = new Button(this);
+        updBtn.setText("Проверить обновление");
+        updBtn.setOnClickListener(v -> onUpdateClick());
+        Button logBtn = new Button(this);
+        logBtn.setText("Лог");
+        logBtn.setOnClickListener(v -> {
+            showLog = !showLog;
+            logBtn.setText(showLog ? "Загрузки" : "Лог");
+        });
         buttons.addView(ok);
+        buttons.addView(updBtn);
+        buttons.addView(logBtn);
         buttons.addView(stop);
         root.addView(buttons);
+        upd = text("Версия " + Updater.currentName(this), 14, false, Gravity.CENTER);
+        root.addView(upd);
 
         root.addView(text("Загрузки", 20, true, Gravity.START));
         ScrollView scroll = new ScrollView(this);
@@ -76,6 +96,67 @@ public class MainActivity extends Activity {
         worker.start();
         bg = new Handler(worker.getLooper());
         bg.post(updater);
+        checkUpdate();
+    }
+
+    private void setUpd(String text, String button) {
+        ui.post(() -> {
+            upd.setText(text);
+            if (button != null) updBtn.setText(button);
+        });
+    }
+
+    private void onUpdateClick() {
+        if (busy) return;
+        if (pending == null) checkUpdate();
+        else installUpdate(pending);
+    }
+
+    private void checkUpdate() {
+        if (busy) return;
+        busy = true;
+        new Thread(() -> {
+            try {
+                Updater.Info i = Updater.check();
+                String cur = Updater.currentName(this);
+                if (i.code > Updater.currentCode(this)) {
+                    pending = i;
+                    setUpd("Доступна версия " + i.name + " (сейчас " + cur + ")", "Установить " + i.name);
+                } else {
+                    pending = null;
+                    setUpd("Версия " + cur + " — актуальная", "Проверить обновление");
+                }
+            } catch (Exception e) {
+                setUpd("Не удалось проверить обновление: " + e.getMessage(), null);
+            } finally {
+                busy = false;
+            }
+        }).start();
+    }
+
+    private void installUpdate(Updater.Info info) {
+        busy = true;
+        new Thread(() -> {
+            try {
+                setUpd("Скачиваю версию " + info.name + "…", null);
+                final long[] last = {0};
+                java.io.File apk = Updater.download(this, (done, total) -> {
+                    long now = System.currentTimeMillis();
+                    if (now - last[0] > 500) {
+                        last[0] = now;
+                        setUpd("Скачиваю " + info.name + ": " + Fmt.size(done) + (total > 0 ? " из " + Fmt.size(total) : ""), null);
+                    }
+                });
+                TorrentEngine e = DownloadService.engine;
+                if (e != null) e.saveAllResume();
+                setUpd("Подтверди установку в системном окне", null);
+                Updater.install(this, apk);
+            } catch (Exception e) {
+                setUpd("Ошибка обновления: " + e.getMessage(), null);
+            } finally {
+                busy = false;
+            }
+        }).start();
     }
 
     private final Runnable updater = new Runnable() {
@@ -93,7 +174,7 @@ public class MainActivity extends Activity {
                 st = "Запуск…";
                 color = Color.WHITE;
             }
-            final String body = render();
+            final String body = safeRender();
             ui.post(() -> {
                 status.setText(st);
                 status.setTextColor(color);
@@ -102,6 +183,33 @@ public class MainActivity extends Activity {
             if (bg != null) bg.postDelayed(this, 2000);
         }
     };
+
+    private String safeRender() {
+        if (showLog) return AppLog.tail(8000);
+        if (renderThread != null && renderThread.isAlive()) {
+            return "Движок не отвечает: запрос завис. Нажми «Лог» — там дамп потоков.";
+        }
+        renderResult = null;
+        renderThread = new Thread(() -> {
+            try {
+                renderResult = render();
+            } catch (Throwable t) {
+                renderResult = "Ошибка: " + t;
+                AppLog.error("LampaDL", "render", t);
+            }
+        }, "lampadl-render");
+        renderThread.start();
+        try {
+            renderThread.join(5000);
+        } catch (InterruptedException ignored) {
+        }
+        String r = renderResult;
+        if (r == null) {
+            AppLog.warn("LampaDL", "ui render timeout");
+            return "Движок не отвечает больше 5 с. Нажми «Лог».";
+        }
+        return r;
+    }
 
     private String render() {
         TorrentEngine e = DownloadService.engine;

@@ -35,6 +35,8 @@ public class DownloadService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        AppLog.init(this);
+        AppLog.warn(TAG, "service create");
         startForeground(1, buildNotification("Запуск…"));
 
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -58,7 +60,7 @@ public class DownloadService extends Service {
                 lastError = null;
                 startResumeSaver();
             } catch (Throwable e) {
-                Log.e(TAG, "start", e);
+                AppLog.error(TAG, "start", e);
                 lastError = e.toString();
             }
         }, "lampadl-start").start();
@@ -79,7 +81,7 @@ public class DownloadService extends Service {
                 } catch (InterruptedException e) {
                     return;
                 } catch (Throwable e) {
-                    Log.e(TAG, "resume saver", e);
+                    AppLog.error(TAG, "resume saver", e);
                 }
             }
         }, "lampadl-resume");
@@ -94,6 +96,7 @@ public class DownloadService extends Service {
 
     @Override
     public void onDestroy() {
+        AppLog.warn(TAG, "service destroy");
         running = false;
         engine = null;
         if (resumeSaver != null) resumeSaver.interrupt();

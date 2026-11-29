@@ -22,6 +22,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Маленький HTTP-сервер на 127.0.0.1:8099:
@@ -37,6 +43,11 @@ public class HttpServer {
     private final Context ctx;
     private final TorrentEngine engine;
     private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final ExecutorService rpcPool = new ThreadPoolExecutor(0, 8, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), r -> {
+        Thread t = new Thread(r, "lampadl-rpc");
+        t.setDaemon(true);
+        return t;
+    });
     private ServerSocket server;
     private volatile boolean running;
 
@@ -54,9 +65,15 @@ public class HttpServer {
             while (running) {
                 try {
                     Socket s = server.accept();
-                    pool.execute(() -> handle(s));
+                    try {
+                        pool.execute(() -> handle(s));
+                    } catch (RejectedExecutionException r) {
+                        s.close();
+                    }
                 } catch (IOException e) {
-                    if (running) Log.e(TAG, "accept", e);
+                    if (running) AppLog.error(TAG, "accept", e);
+                } catch (Throwable e) {
+                    AppLog.error(TAG, "accept loop", e);
                 }
             }
         }, "lampadl-http");
@@ -71,6 +88,7 @@ public class HttpServer {
         } catch (IOException ignored) {
         }
         pool.shutdownNow();
+        rpcPool.shutdownNow();
     }
 
     /* ---------------- обработка запроса ---------------- */
@@ -110,7 +128,7 @@ public class HttpServer {
                 }
                 byte[] body = readBytes(in, Math.min(len, 1024 * 1024));
                 JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
-                byte[] resp = engine.rpc(req).toString().getBytes(StandardCharsets.UTF_8);
+                byte[] resp = callRpc(req).toString().getBytes(StandardCharsets.UTF_8);
                 send(out, 200, "OK", "application/json; charset=utf-8", resp, false);
                 return;
             }
@@ -125,6 +143,11 @@ public class HttpServer {
                 try (InputStream a = ctx.getAssets().open("lampa-dl.js")) {
                     send(out, 200, "OK", "application/javascript; charset=utf-8", readAll(a), head);
                 }
+                return;
+            }
+
+            if (rawPath.equals("/log")) {
+                sendText(out, 200, "OK", AppLog.tail(64 * 1024));
                 return;
             }
 
@@ -150,10 +173,40 @@ public class HttpServer {
             }
 
             sendText(out, 404, "Not Found", "not found");
-        } catch (Exception e) {
-            // клиент закрыл соединение (обычное дело при перемотке) — молча
+        } catch (IOException e) {
             Log.d(TAG, "http: " + e);
+        } catch (Throwable e) {
+            AppLog.error(TAG, "http handler", e);
         }
+    }
+
+    private JSONObject callRpc(JSONObject req) {
+        String method = req.optString("method");
+        Future<JSONObject> f;
+        try {
+            f = rpcPool.submit(() -> engine.rpc(req));
+        } catch (RejectedExecutionException e) {
+            AppLog.warn(TAG, "rpc rejected, pool busy: " + method);
+            return failJson("движок перегружен: слишком много зависших запросов, см. лог");
+        }
+        try {
+            return f.get(10, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            AppLog.warn(TAG, "rpc timeout " + method + "\n" + AppLog.dumpThreads());
+            return failJson("движок не отвечает больше 10 с (метод " + method + "), подробности в логе");
+        } catch (Exception e) {
+            AppLog.error(TAG, "rpc " + method, e);
+            return failJson("внутренняя ошибка: " + e);
+        }
+    }
+
+    private static JSONObject failJson(String msg) {
+        JSONObject r = new JSONObject();
+        try {
+            r.put("result", msg);
+        } catch (Exception ignored) {
+        }
+        return r;
     }
 
     private void sendFile(OutputStream out, File f, String range, boolean head) throws IOException {

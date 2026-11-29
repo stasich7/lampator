@@ -35,7 +35,9 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -105,7 +107,7 @@ public class TorrentEngine {
                 try {
                     onAlert(alert);
                 } catch (Throwable e) {
-                    Log.e(TAG, "alert", e);
+                    AppLog.error(TAG, "alert", e);
                 }
             }
         });
@@ -193,18 +195,15 @@ public class TorrentEngine {
                     sm.download(e.optString("magnet"), saveDir, new torrent_flags_t());
                 }
             } catch (Throwable ex) {
-                Log.e(TAG, "restore " + hash, ex);
+                AppLog.error(TAG, "restore " + hash, ex);
             }
         }
     }
 
     public void saveAllResume() {
-        synchronized (this) {
-            Iterator<String> it = registry.keys();
-            while (it.hasNext()) {
-                TorrentHandle th = find(it.next());
-                if (th != null && th.needSaveResumeData()) th.saveResumeData(TorrentHandle.SAVE_INFO_DICT);
-            }
+        for (String key : keys()) {
+            TorrentHandle th = find(key);
+            if (th != null && th.needSaveResumeData()) th.saveResumeData(TorrentHandle.SAVE_INFO_DICT);
         }
     }
 
@@ -219,10 +218,10 @@ public class TorrentEngine {
             JSONObject out;
             switch (method) {
                 case "torrent-add":
-                    out = add(args.optString("filename"));
+                    out = add(args.optString("filename"), args.optString("name"));
                     break;
                 case "torrent-get":
-                    out = get(args.optJSONArray("ids"));
+                    out = get(args.optJSONArray("ids"), wantFiles(args));
                     break;
                 case "torrent-remove":
                     out = remove(args.optJSONArray("ids"), args.optBoolean("delete-local-data", false));
@@ -245,7 +244,7 @@ public class TorrentEngine {
             res.put("result", "success");
             res.put("arguments", out);
         } catch (Throwable e) {
-            Log.e(TAG, "rpc", e);
+            AppLog.error(TAG, "rpc " + req.optString("method"), e);
             try {
                 res.put("result", e.getMessage() != null ? e.getMessage() : e.toString());
             } catch (Exception ignored) {
@@ -254,12 +253,12 @@ public class TorrentEngine {
         return res;
     }
 
-    private JSONObject add(String link) throws Exception {
+    private JSONObject add(String link, String title) throws Exception {
         if (link == null || link.isEmpty()) throw new IllegalArgumentException("пустая ссылка");
 
         if (!link.toLowerCase(Locale.US).startsWith("magnet:")) {
             Object got = fetch(link, 0);
-            if (got instanceof String) return add((String) got); // редирект на magnet
+            if (got instanceof String) return add((String) got, title); // редирект на magnet
             byte[] data = (byte[]) got;
             TorrentInfo ti = new TorrentInfo(data);
             String hash = keyOf(ti.infoHashes());
@@ -271,11 +270,13 @@ public class TorrentEngine {
                     JSONObject entry = new JSONObject()
                             .put("name", ti.name())
                             .put("added", System.currentTimeMillis());
+                    if (title != null && !title.isEmpty()) entry.put("title", title);
                     if (ti.totalSize() + SPACE_MARGIN > saveDir.getUsableSpace()) entry.put("nospace", true);
                     registry.put(hash, entry);
                     saveRegistry();
                 }
             }
+            if (dup) setTitle(hash, title);
             if (!dup || find(hash) == null) sm.download(ti, saveDir);
             return added(hash, ti.name(), dup);
         }
@@ -288,13 +289,16 @@ public class TorrentEngine {
         synchronized (this) {
             dup = registry.has(hash);
             if (!dup) {
-                registry.put(hash, new JSONObject()
+                JSONObject entry = new JSONObject()
                         .put("name", name)
                         .put("magnet", link)
-                        .put("added", System.currentTimeMillis()));
+                        .put("added", System.currentTimeMillis());
+                if (title != null && !title.isEmpty()) entry.put("title", title);
+                registry.put(hash, entry);
                 saveRegistry();
             }
         }
+        if (dup) setTitle(hash, title);
         if (!dup || find(hash) == null) sm.download(link, saveDir, new torrent_flags_t());
         return added(hash, name, dup);
     }
@@ -339,18 +343,67 @@ public class TorrentEngine {
         }
     }
 
-    private synchronized JSONObject get(JSONArray ids) throws Exception {
-        JSONArray list = new JSONArray();
+    private static boolean wantFiles(JSONObject args) {
+        JSONArray f = args.optJSONArray("fields");
+        if (f == null) return true;
+        for (int i = 0; i < f.length(); i++) {
+            if ("files".equals(f.optString(i))) return true;
+        }
+        return false;
+    }
+
+    private synchronized List<String> keys() {
+        List<String> list = new ArrayList<>();
         Iterator<String> it = registry.keys();
-        while (it.hasNext()) {
-            String hash = it.next();
-            if (ids != null && !contains(ids, hash)) continue;
-            list.put(describe(hash, registry.getJSONObject(hash)));
+        while (it.hasNext()) list.add(it.next());
+        return list;
+    }
+
+    private synchronized void setTitle(String hash, String title) {
+        if (title == null || title.isEmpty()) return;
+        JSONObject r = registry.optJSONObject(hash);
+        if (r == null || r.optString("title").length() > 0) return;
+        try {
+            r.put("title", title);
+        } catch (Exception ignored) {
+        }
+        saveRegistry();
+    }
+
+    private synchronized void rememberName(String hash, String name) {
+        JSONObject r = registry.optJSONObject(hash);
+        if (r == null || name.equals(r.optString("name"))) return;
+        try {
+            r.put("name", name);
+        } catch (Exception ignored) {
+        }
+        saveRegistry();
+    }
+
+    private JSONObject get(JSONArray ids, boolean files) throws Exception {
+        List<String> hashes = new ArrayList<>();
+        List<JSONObject> entries = new ArrayList<>();
+        synchronized (this) {
+            Iterator<String> it = registry.keys();
+            while (it.hasNext()) {
+                String hash = it.next();
+                if (ids != null && !contains(ids, hash)) continue;
+                hashes.add(hash);
+                entries.add(new JSONObject(registry.getJSONObject(hash).toString()));
+            }
+        }
+        JSONArray list = new JSONArray();
+        for (int i = 0; i < hashes.size(); i++) {
+            try {
+                list.put(describe(hashes.get(i), entries.get(i), files));
+            } catch (Throwable ex) {
+                AppLog.error(TAG, "describe " + hashes.get(i), ex);
+            }
         }
         return new JSONObject().put("torrents", list);
     }
 
-    private JSONObject describe(String hash, JSONObject e) throws Exception {
+    private JSONObject describe(String hash, JSONObject e, boolean wantFiles) throws Exception {
         JSONObject t = new JSONObject()
                 .put("id", hash)
                 .put("hashString", hash)
@@ -360,7 +413,9 @@ public class TorrentEngine {
 
         TorrentHandle th = find(hash);
         if (th == null) {
-            return t.put("name", e.optString("name", hash))
+            String fallback = e.optBoolean("done") || e.optString("title").isEmpty()
+                    ? e.optString("name", hash) : e.optString("title");
+            return t.put("name", fallback)
                     .put("percentDone", e.optBoolean("done") ? 1 : 0)
                     .put("status", 2)
                     .put("rateDownload", 0)
@@ -376,12 +431,12 @@ public class TorrentEngine {
         }
 
         TorrentStatus st = th.status();
+        boolean meta = st.hasMetadata();
         String name = st.name();
         if (name == null || name.isEmpty()) name = e.optString("name", hash);
-        if (st.hasMetadata() && !name.equals(e.optString("name"))) {
-            e.put("name", name);
-            saveRegistry();
-        }
+        if (meta && !name.equals(e.optString("name"))) rememberName(hash, name);
+        String title = e.optString("title", "");
+        if (!meta && title.length() > 0) name = title;
 
         long wanted = st.totalWanted();
         long done = st.totalWantedDone();
@@ -404,6 +459,7 @@ public class TorrentEngine {
             default:
                 status = 4;
         }
+        if (!meta) status = 2;
         if (paused) status = 0;
 
         t.put("name", name)
@@ -430,6 +486,7 @@ public class TorrentEngine {
                     + Fmt.size(Math.max(0, wanted - done)) + ", свободно " + Fmt.size(saveDir.getUsableSpace()));
         }
 
+        if (wantFiles) {
         JSONArray files = new JSONArray();
         TorrentInfo ti = th.torrentFile();
         if (ti != null && ti.isValid()) {
@@ -443,6 +500,7 @@ public class TorrentEngine {
             }
         }
         t.put("files", files);
+        }
         return t;
     }
 
@@ -494,12 +552,11 @@ public class TorrentEngine {
     }
 
     /** Короткая сводка для уведомления: «Качается 2 · 45% · 3.2 МБ/с». */
-    public synchronized String summary() {
+    public String summary() {
         int active = 0, done = 0;
         long wanted = 0, have = 0, rate = 0;
-        Iterator<String> it = registry.keys();
-        while (it.hasNext()) {
-            TorrentHandle th = find(it.next());
+        for (String key : keys()) {
+            TorrentHandle th = find(key);
             if (th == null) continue;
             TorrentStatus st = th.status();
             if (st.isFinished() || st.isSeeding()) {
@@ -542,7 +599,7 @@ public class TorrentEngine {
             }
             Log.w(TAG, "no space: need " + need + ", free " + free);
         } catch (Throwable e) {
-            Log.e(TAG, "checkSpace", e);
+            AppLog.error(TAG, "checkSpace", e);
         }
     }
 
@@ -596,7 +653,7 @@ public class TorrentEngine {
                 return new JSONObject(new String(Files.readAllBytes(registryFile.toPath()), "UTF-8"));
             }
         } catch (Exception e) {
-            Log.e(TAG, "registry", e);
+            AppLog.error(TAG, "registry", e);
         }
         return new JSONObject();
     }
@@ -605,7 +662,7 @@ public class TorrentEngine {
         try {
             writeFile(registryFile, registry.toString().getBytes("UTF-8"));
         } catch (Exception e) {
-            Log.e(TAG, "save registry", e);
+            AppLog.error(TAG, "save registry", e);
         }
     }
 
@@ -614,7 +671,7 @@ public class TorrentEngine {
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(data);
         } catch (Exception e) {
-            Log.e(TAG, "write " + f, e);
+            AppLog.error(TAG, "write " + f, e);
             return;
         }
         //noinspection ResultOfMethodCallIgnored
