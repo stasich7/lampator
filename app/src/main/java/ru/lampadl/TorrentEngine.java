@@ -53,6 +53,7 @@ public class TorrentEngine {
     private final File stateDir;
     private final File registryFile;
     private JSONObject registry;
+    private final java.util.Set<String> hashNameLogged = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     public TorrentEngine(Context ctx) {
         saveDir = pickSaveDir(ctx);
@@ -276,6 +277,7 @@ public class TorrentEngine {
                     saveRegistry();
                 }
             }
+            AppLog.warn(TAG, "add torrent-file: hash=" + hash + " dup=" + dup + " torrentName='" + ti.name() + "' title='" + title + "'");
             if (dup) setTitle(hash, title);
             if (!dup || find(hash) == null) sm.download(ti, saveDir);
             return added(hash, ti.name(), dup);
@@ -298,6 +300,7 @@ public class TorrentEngine {
                 saveRegistry();
             }
         }
+        AppLog.warn(TAG, "add magnet: hash=" + hash + " dup=" + dup + " dn='" + p.getName() + "' title='" + title + "'");
         if (dup) setTitle(hash, title);
         if (!dup || find(hash) == null) sm.download(link, saveDir, new torrent_flags_t());
         return added(hash, name, dup);
@@ -435,6 +438,9 @@ public class TorrentEngine {
         String name = st.name();
         if (name == null || name.isEmpty()) name = e.optString("name", hash);
         if (meta && !name.equals(e.optString("name"))) rememberName(hash, name);
+        if (name.matches("(?i)[0-9a-f]{32,64}") && hashNameLogged.add(hash)) {
+            AppLog.warn(TAG, "hash-like name: hash=" + hash + " meta=" + meta + " st.name='" + st.name() + "' regName='" + e.optString("name") + "' title='" + e.optString("title") + "'");
+        }
         String title = e.optString("title", "");
         if (!meta && title.length() > 0) name = title;
 
