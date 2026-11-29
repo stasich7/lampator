@@ -13,6 +13,7 @@ import org.libtorrent4j.FileStorage;
 import org.libtorrent4j.InfoHash;
 import org.libtorrent4j.SessionHandle;
 import org.libtorrent4j.SessionManager;
+import org.libtorrent4j.SettingsPack;
 import org.libtorrent4j.Sha1Hash;
 import org.libtorrent4j.TorrentFlags;
 import org.libtorrent4j.TorrentHandle;
@@ -60,6 +61,8 @@ public class TorrentEngine {
     private final java.util.concurrent.ConcurrentHashMap<String, JSONObject> snap = new java.util.concurrent.ConcurrentHashMap<>();
     private final Object snapLock = new Object();
     private volatile Thread snapThread;
+    private volatile long callStart;
+    private volatile long freeSpaceCache = -1;
     private final java.util.Set<String> hashNameLogged = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     public TorrentEngine(Context ctx) {
@@ -120,15 +123,66 @@ public class TorrentEngine {
             }
         });
         sm.start();
+        limitActiveDownloads(2);
         restore();
         startSnapshots();
     }
 
+    private void limitActiveDownloads(int n) {
+        try {
+            SettingsPack sp = new SettingsPack();
+            boolean ok = false;
+            for (String name : new String[]{"setActiveDownloads", "activeDownloads"}) {
+                try {
+                    sp.getClass().getMethod(name, int.class).invoke(sp, n);
+                    ok = true;
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (ok) {
+                sm.applySettings(sp);
+                AppLog.warn(TAG, "active downloads limit = " + n);
+            } else {
+                AppLog.warn(TAG, "active downloads limit: setter not found");
+            }
+        } catch (Throwable e) {
+            AppLog.error(TAG, "limitActiveDownloads", e);
+        }
+    }
+
+    private void startWatchdog() {
+        Thread wd = new Thread(() -> {
+            long lastDump = 0;
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ie) {
+                    return;
+                }
+                long cs = callStart;
+                long now = System.currentTimeMillis();
+                if (cs != 0 && now - cs > 2500 && now - lastDump > 60000) {
+                    lastDump = now;
+                    AppLog.warn(TAG, "snapshot call stuck " + (now - cs) + " ms\n" + AppLog.dumpThreads() + AppLog.nativeThreads());
+                }
+            }
+        }, "lampadl-watchdog");
+        wd.setDaemon(true);
+        wd.start();
+    }
+
     private void startSnapshots() {
+        startWatchdog();
         Thread th = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
                 long t0 = System.currentTimeMillis();
                 try {
+                    callStart = t0;
+                    try {
+                        freeSpaceCache = saveDir.getUsableSpace();
+                    } catch (Throwable ignored) {
+                    }
                     List<String> hashes = keys();
                     for (String h : hashes) {
                         if (Thread.currentThread().isInterrupted()) return;
@@ -139,6 +193,7 @@ public class TorrentEngine {
                                 if (r == null) continue;
                                 e = new JSONObject(r.toString());
                             }
+                            callStart = System.currentTimeMillis();
                             snap.put(h, describe(h, e, false));
                         } catch (Throwable ex) {
                             AppLog.error(TAG, "snapshot " + h, ex);
@@ -148,6 +203,7 @@ public class TorrentEngine {
                 } catch (Throwable ex) {
                     AppLog.error(TAG, "snapshot pass", ex);
                 }
+                callStart = 0;
                 long took = System.currentTimeMillis() - t0;
                 if (took > 3000) slow("slow snapshot pass: " + took + " ms");
                 synchronized (snapLock) {
@@ -212,9 +268,9 @@ public class TorrentEngine {
             // скачали — останавливаем раздачу, чтобы не грузить приставку
             th.unsetFlags(TorrentFlags.AUTO_MANAGED);
             th.pause();
+            String doneKey = keyFor(th);
             synchronized (this) {
-                String key = keyFor(th);
-                JSONObject e = key != null ? registry.optJSONObject(key) : null;
+                JSONObject e = doneKey != null ? registry.optJSONObject(doneKey) : null;
                 if (e != null) {
                     try {
                         e.put("done", true);
@@ -228,11 +284,12 @@ public class TorrentEngine {
     }
 
     /** Возвращает загрузки после перезапуска приложения. */
-    private synchronized void restore() {
-        Iterator<String> it = registry.keys();
-        while (it.hasNext()) {
-            String hash = it.next();
-            JSONObject e = registry.optJSONObject(hash);
+    private void restore() {
+        for (String hash : keys()) {
+            JSONObject e;
+            synchronized (this) {
+                e = registry.optJSONObject(hash);
+            }
             try {
                 File resume = new File(stateDir, hash + ".resume");
                 if (resume.exists()) {
@@ -296,8 +353,8 @@ public class TorrentEngine {
                 case "session-get":
                     out = new JSONObject()
                             .put("download-dir", saveDir.getAbsolutePath())
-                            .put("download-dir-free-space", saveDir.getUsableSpace())
                             .put("version", "LampaDL 1.1");
+                    if (freeSpaceCache >= 0) out.put("download-dir-free-space", freeSpaceCache);
                     break;
                 default:
                     throw new IllegalArgumentException("unknown method " + method);
@@ -628,7 +685,7 @@ public class TorrentEngine {
         }
         if (e.has("nospace") && paused) {
             t.put("error", 3).put("errorString", "Не хватает места: нужно ещё "
-                    + Fmt.size(Math.max(0, wanted - done)) + ", свободно " + Fmt.size(saveDir.getUsableSpace()));
+                    + Fmt.size(Math.max(0, wanted - done)) + ", свободно " + Fmt.size(Math.max(0, freeSpaceCache)));
         }
 
         if (wantFiles) {
@@ -768,13 +825,15 @@ public class TorrentEngine {
     /* ---------------- служебное ---------------- */
 
     /** Ключ реестра для торрента (v1-хэш или «лучший» хэш, как его записали при добавлении). */
-    private synchronized String keyFor(TorrentHandle th) {
+    private String keyFor(TorrentHandle th) {
         try {
             InfoHash ih = new InfoHash(th.swig().info_hashes());
             String v1 = ih.getV1().toHex();
-            if (registry.has(v1)) return v1;
             String best = ih.getBest().toHex();
-            if (registry.has(best)) return best;
+            synchronized (this) {
+                if (registry.has(v1)) return v1;
+                if (registry.has(best)) return best;
+            }
         } catch (Throwable ignored) {
         }
         return null;

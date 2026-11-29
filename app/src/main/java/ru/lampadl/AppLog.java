@@ -4,10 +4,16 @@ import android.content.Context;
 import android.util.Log;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileWriter;
 import java.io.RandomAccessFile;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -74,6 +80,60 @@ public final class AppLog {
             return nl >= 0 ? s.substring(nl + 1) : s;
         } catch (Throwable e) {
             return "Не удалось прочитать лог: " + e;
+        }
+    }
+
+    private static Map<String, String[]> sampleTasks() {
+        Map<String, String[]> m = new HashMap<>();
+        File[] dirs = new File("/proc/self/task").listFiles();
+        if (dirs == null) return m;
+        for (File d : dirs) {
+            try (FileInputStream in = new FileInputStream(new File(d, "stat"))) {
+                byte[] buf = new byte[2048];
+                int n = in.read(buf);
+                if (n <= 0) continue;
+                String s = new String(buf, 0, n, "UTF-8");
+                int l = s.indexOf('(');
+                int r = s.lastIndexOf(')');
+                String comm = s.substring(l + 1, r);
+                String[] f = s.substring(r + 2).split(" ");
+                long ticks = Long.parseLong(f[11]) + Long.parseLong(f[12]);
+                m.put(d.getName(), new String[]{comm, f[0], String.valueOf(ticks)});
+            } catch (Throwable ignored) {
+            }
+        }
+        return m;
+    }
+
+    public static String nativeThreads() {
+        try {
+            Map<String, String[]> a = sampleTasks();
+            Thread.sleep(1000);
+            Map<String, String[]> b = sampleTasks();
+            List<String[]> rows = new ArrayList<>();
+            for (Map.Entry<String, String[]> en : b.entrySet()) {
+                String[] x = en.getValue();
+                String[] y = a.get(en.getKey());
+                long delta = y == null ? 0 : Long.parseLong(x[2]) - Long.parseLong(y[2]);
+                rows.add(new String[]{String.valueOf(delta), en.getKey(), x[0], x[1]});
+            }
+            Collections.sort(rows, new Comparator<String[]>() {
+                @Override
+                public int compare(String[] p, String[] q) {
+                    return Long.compare(Long.parseLong(q[0]), Long.parseLong(p[0]));
+                }
+            });
+            StringBuilder sb = new StringBuilder("native threads (cpu% за 1 с, tid, имя, состояние R/S/D):\n");
+            int shown = 0;
+            for (String[] r : rows) {
+                if (shown < 10 || r[3].equals("D")) {
+                    sb.append("  ").append(r[0]).append("%  ").append(r[1]).append("  ").append(r[2]).append("  ").append(r[3]).append('\n');
+                    shown++;
+                }
+            }
+            return sb.toString();
+        } catch (Throwable e) {
+            return "native threads: " + e;
         }
     }
 

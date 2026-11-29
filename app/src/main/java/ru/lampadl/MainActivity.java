@@ -219,7 +219,8 @@ public class MainActivity extends Activity {
         TorrentEngine e = DownloadService.engine;
         if (e == null) return "Сервер ещё не запущен";
         try {
-            JSONObject r = e.rpc(new JSONObject().put("method", "torrent-get"));
+            JSONObject r = e.rpc(new JSONObject().put("method", "torrent-get")
+                    .put("arguments", new JSONObject().put("fields", new JSONArray().put("hashString"))));
             JSONArray ts = r.getJSONObject("arguments").getJSONArray("torrents");
             if (ts.length() == 0) return "Загрузок пока нет.\nВ Lampa: долгое нажатие OK на раздаче → «Скачать на приставку».";
             StringBuilder sb = new StringBuilder();

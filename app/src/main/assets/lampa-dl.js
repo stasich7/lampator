@@ -191,8 +191,8 @@
     }).catch(fail);
   }
 
-  function freeSpace() {
-    return rpc('session-get').then(function (a) { return a['download-dir-free-space']; });
+  function freeSpace(ms) {
+    return rpc('session-get', {}, ms).then(function (a) { return a['download-dir-free-space']; });
   }
 
   /* Хватает ли места под раздачу размером need. Если нет — предлагаем почистить. */
@@ -375,7 +375,7 @@
 
   function showDownloads(back) {
     back = back || ctl();
-    Promise.all([rpc('torrent-get', { fields: FIELDS_LIGHT }), freeSpace().catch(function () { return null; })]).then(function (res) {
+    Promise.all([rpc('torrent-get', { fields: FIELDS_LIGHT }), freeSpace(2000).catch(function () { return null; })]).then(function (res) {
       var a = res[0], free = res[1];
       var ts = a.torrents.sort(function (x, y) { return y.addedDate - x.addedDate; });
       var rows = [{ title: '↻ Обновить', refresh: true }];
