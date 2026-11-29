@@ -53,6 +53,10 @@ public class TorrentEngine {
     private final File stateDir;
     private final File registryFile;
     private JSONObject registry;
+    private final Object cacheLock = new Object();
+    private final java.util.Map<String, Object[]> cache = new java.util.HashMap<>();
+    private final java.util.Map<String, Object[]> inflight = new java.util.HashMap<>();
+    private volatile long lastSlowLog;
     private final java.util.Set<String> hashNameLogged = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     public TorrentEngine(Context ctx) {
@@ -217,12 +221,13 @@ public class TorrentEngine {
             JSONObject args = req.optJSONObject("arguments");
             if (args == null) args = new JSONObject();
             JSONObject out;
+            if (!method.equals("torrent-get") && !method.equals("session-get")) invalidate();
             switch (method) {
                 case "torrent-add":
                     out = add(args.optString("filename"), args.optString("name"));
                     break;
                 case "torrent-get":
-                    out = get(args.optJSONArray("ids"), wantFiles(args));
+                    out = getShared(args.optJSONArray("ids"), wantFiles(args));
                     break;
                 case "torrent-remove":
                     out = remove(args.optJSONArray("ids"), args.optBoolean("delete-local-data", false));
@@ -383,7 +388,63 @@ public class TorrentEngine {
         saveRegistry();
     }
 
+    private void slow(String msg) {
+        long now = System.currentTimeMillis();
+        if (now - lastSlowLog < 5000) return;
+        lastSlowLog = now;
+        AppLog.warn(TAG, msg);
+    }
+
+    private void invalidate() {
+        synchronized (cacheLock) {
+            cache.clear();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private JSONObject getShared(JSONArray ids, boolean files) throws Exception {
+        String key = (files ? "F|" : "L|") + (ids == null ? "*" : ids.toString());
+        java.util.concurrent.FutureTask<JSONObject> task;
+        boolean owner = false;
+        synchronized (cacheLock) {
+            long now = System.currentTimeMillis();
+            Object[] c = cache.get(key);
+            if (c != null && now - (Long) c[0] < 1000) return (JSONObject) c[1];
+            Object[] f = inflight.get(key);
+            if (f != null && now - (Long) f[0] > 15000) f = null;
+            if (f != null) {
+                if (c != null && now - (Long) c[0] < 30000) return (JSONObject) c[1];
+                task = (java.util.concurrent.FutureTask<JSONObject>) f[1];
+            } else {
+                final JSONArray fids = ids;
+                final boolean ffiles = files;
+                task = new java.util.concurrent.FutureTask<>(() -> get(fids, ffiles));
+                inflight.put(key, new Object[]{now, task});
+                owner = true;
+            }
+        }
+        if (owner) {
+            task.run();
+            synchronized (cacheLock) {
+                Object[] f = inflight.get(key);
+                if (f != null && f[1] == task) inflight.remove(key);
+                try {
+                    cache.put(key, new Object[]{System.currentTimeMillis(), task.get()});
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        try {
+            return task.get(9, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            throw e;
+        }
+    }
+
     private JSONObject get(JSONArray ids, boolean files) throws Exception {
+        long t0 = System.currentTimeMillis();
         List<String> hashes = new ArrayList<>();
         List<JSONObject> entries = new ArrayList<>();
         synchronized (this) {
@@ -403,6 +464,8 @@ public class TorrentEngine {
                 AppLog.error(TAG, "describe " + hashes.get(i), ex);
             }
         }
+        long took = System.currentTimeMillis() - t0;
+        if (took > 500) slow("slow torrent-get: " + took + " ms, torrents=" + hashes.size() + ", files=" + files);
         return new JSONObject().put("torrents", list);
     }
 
@@ -433,7 +496,10 @@ public class TorrentEngine {
                     .put("files", new JSONArray());
         }
 
+        long ts0 = System.currentTimeMillis();
         TorrentStatus st = th.status();
+        long tsMs = System.currentTimeMillis() - ts0;
+        if (tsMs > 500) slow("slow th.status(): " + tsMs + " ms, hash=" + hash);
         boolean meta = st.hasMetadata();
         String name = st.name();
         if (name == null || name.isEmpty()) name = e.optString("name", hash);
@@ -559,25 +625,28 @@ public class TorrentEngine {
 
     /** Короткая сводка для уведомления: «Качается 2 · 45% · 3.2 МБ/с». */
     public String summary() {
-        int active = 0, done = 0;
-        long wanted = 0, have = 0, rate = 0;
-        for (String key : keys()) {
-            TorrentHandle th = find(key);
-            if (th == null) continue;
-            TorrentStatus st = th.status();
-            if (st.isFinished() || st.isSeeding()) {
-                done++;
-                continue;
+        try {
+            JSONArray ts = getShared(null, false).getJSONArray("torrents");
+            int active = 0, done = 0;
+            long wanted = 0, have = 0, rate = 0;
+            for (int i = 0; i < ts.length(); i++) {
+                JSONObject t = ts.getJSONObject(i);
+                if (t.optDouble("percentDone") >= 1) {
+                    done++;
+                    continue;
+                }
+                if (t.optInt("status") == 0) continue;
+                active++;
+                wanted += t.optLong("sizeWhenDone");
+                have += t.optLong("downloadedEver");
+                rate += t.optLong("rateDownload");
             }
-            if (th.getFlags().and_(TorrentFlags.PAUSED).non_zero()) continue;
-            active++;
-            wanted += st.totalWanted();
-            have += st.totalWantedDone();
-            rate += st.downloadPayloadRate();
+            if (active == 0) return done > 0 ? "Скачано: " + done + ". Активных загрузок нет" : "Загрузок нет";
+            int pct = wanted > 0 ? (int) (have * 100 / wanted) : 0;
+            return "Качается: " + active + " · " + pct + "% · " + Fmt.size(rate) + "/с";
+        } catch (Throwable e) {
+            return "Загрузки: нет данных";
         }
-        if (active == 0) return done > 0 ? "Скачано: " + done + ". Активных загрузок нет" : "Загрузок нет";
-        int pct = wanted > 0 ? (int) (have * 100 / wanted) : 0;
-        return "Качается: " + active + " · " + pct + "% · " + Fmt.size(rate) + "/с";
     }
 
     private static final long SPACE_MARGIN = 200L * 1024 * 1024;
