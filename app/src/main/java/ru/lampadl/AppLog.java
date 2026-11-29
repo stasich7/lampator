@@ -67,6 +67,13 @@ public final class AppLog {
         }
     }
 
+    public static String tailLines(int n) {
+        String[] lines = tail(24000).split("\n");
+        StringBuilder sb = new StringBuilder();
+        for (int i = Math.max(0, lines.length - n); i < lines.length; i++) sb.append(lines[i]).append('\n');
+        return sb.toString();
+    }
+
     public static synchronized String tail(int maxBytes) {
         if (file == null || !file.exists()) return "Лог пуст";
         try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
@@ -127,7 +134,13 @@ public final class AppLog {
             int shown = 0;
             for (String[] r : rows) {
                 if (shown < 10 || r[3].equals("D")) {
-                    sb.append("  ").append(r[0]).append("%  ").append(r[1]).append("  ").append(r[2]).append("  ").append(r[3]).append('\n');
+                    sb.append("  ").append(r[0]).append("%  ").append(r[1]).append("  ").append(r[2]).append("  ").append(r[3]);
+                    if (shown < 6 || r[3].equals("D")) {
+                        String base = "/proc/self/task/" + r[1];
+                        sb.append("  wchan=").append(readSmall(base + "/wchan"));
+                        sb.append("  sys=").append(sysName(readSmall(base + "/syscall")));
+                    }
+                    sb.append('\n');
                     shown++;
                 }
             }
@@ -137,28 +150,71 @@ public final class AppLog {
         }
     }
 
+    private static String readSmall(String path) {
+        try (FileInputStream in = new FileInputStream(path)) {
+            byte[] buf = new byte[256];
+            int n = in.read(buf);
+            return n <= 0 ? "-" : new String(buf, 0, n, "UTF-8").trim();
+        } catch (Throwable e) {
+            return "n/a";
+        }
+    }
+
+    private static String sysName(String raw) {
+        String first = raw.split(" ")[0];
+        switch (first) {
+            case "3": return "3(read)";
+            case "4": return "4(write)";
+            case "118": return "118(fsync)";
+            case "148": return "148(fdatasync)";
+            case "144": return "144(msync)";
+            case "180": return "180(pread64)";
+            case "181": return "181(pwrite64)";
+            case "240": return "240(futex)";
+            case "162": return "162(nanosleep)";
+            case "265": return "265(clock_nanosleep)";
+            case "168": return "168(poll)";
+            case "336": return "336(ppoll)";
+            case "346": return "346(epoll_pwait)";
+            case "142": return "142(select)";
+            case "54": return "54(ioctl)";
+            default: return first;
+        }
+    }
+
     public static synchronized String dumpThreads() {
         long now = System.currentTimeMillis();
         if (now - lastDump < 60000) return "(дамп потоков уже был меньше минуты назад)";
         lastDump = now;
         StringBuilder sb = new StringBuilder();
-        int skipped = 0;
+        int idle = 0;
         for (Map.Entry<Thread, StackTraceElement[]> en : Thread.getAllStackTraces().entrySet()) {
+            if (en.getKey() == Thread.currentThread()) continue;
             StackTraceElement[] st = en.getValue();
             String name = en.getKey().getName().toLowerCase(Locale.US);
-            boolean relevant = name.contains("lampadl") || name.contains("libtorrent");
+            boolean relevant = name.contains("lampadl") || name.contains("libtorrent") || name.contains("ltsess");
             for (int i = 0; i < st.length && !relevant; i++) {
                 String c = st[i].getClassName();
                 if (c.contains("libtorrent4j") || c.contains("ru.lampadl")) relevant = true;
             }
-            if (!relevant) {
-                skipped++;
-                continue;
+            if (!relevant) continue;
+            if (st.length > 0) {
+                String top = st[0].getMethodName();
+                if (top.equals("nativePollOnce") || top.equals("poll") || top.equals("wait_for_alert_ms")
+                        || top.equals("sleep") || top.equals("park") || top.equals("wait")) {
+                    idle++;
+                    continue;
+                }
             }
-            sb.append("--- ").append(en.getKey().getName()).append(" [").append(en.getKey().getState()).append("]\n");
-            for (int i = 0; i < st.length && i < 12; i++) sb.append("    at ").append(st[i]).append('\n');
+            sb.append(en.getKey().getName()).append(" [").append(en.getKey().getState()).append("] ");
+            for (int i = 0; i < st.length && i < 3; i++) {
+                String c = st[i].getClassName();
+                sb.append(i == 0 ? "" : " <- ").append(c.substring(c.lastIndexOf('.') + 1)).append('.').append(st[i].getMethodName());
+                if (st[i].getLineNumber() > 0) sb.append(':').append(st[i].getLineNumber());
+            }
+            sb.append('\n');
         }
-        sb.append("(пропущено потоков без libtorrent/lampadl: ").append(skipped).append(")\n");
+        sb.append("(ждущих потоков пропущено: ").append(idle).append(")\n");
         return sb.toString();
     }
 }

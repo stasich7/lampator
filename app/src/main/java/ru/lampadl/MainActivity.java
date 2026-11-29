@@ -182,6 +182,7 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 status.setText(st);
                 status.setTextColor(color);
+                list.setTextSize(TypedValue.COMPLEX_UNIT_SP, showLog ? 12 : 16);
                 list.setText(body);
             });
             if (bg != null) bg.postDelayed(this, 2000);
@@ -189,7 +190,7 @@ public class MainActivity extends Activity {
     };
 
     private String safeRender() {
-        if (showLog) return AppLog.tail(8000);
+        if (showLog) return AppLog.tailLines(30);
         if (renderThread != null && renderThread.isAlive()) {
             return "Движок не отвечает: запрос завис. Нажми «Лог» — там дамп потоков.";
         }

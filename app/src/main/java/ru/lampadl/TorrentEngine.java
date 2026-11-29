@@ -62,6 +62,9 @@ public class TorrentEngine {
     private final Object snapLock = new Object();
     private volatile Thread snapThread;
     private volatile long callStart;
+    private final java.util.concurrent.ConcurrentHashMap<String, TorrentHandle> handles = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> pausedCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private int passes;
     private volatile long freeSpaceCache = -1;
     private final java.util.Set<String> hashNameLogged = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
@@ -122,7 +125,14 @@ public class TorrentEngine {
                 }
             }
         });
-        sm.start();
+        Thread cur = Thread.currentThread();
+        String curName = cur.getName();
+        cur.setName("ltsess");
+        try {
+            sm.start();
+        } finally {
+            cur.setName(curName);
+        }
         limitActiveDownloads(2);
         restore();
         startSnapshots();
@@ -177,6 +187,8 @@ public class TorrentEngine {
         Thread th = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
                 long t0 = System.currentTimeMillis();
+                passes++;
+                if (passes % 20 == 0) pausedCache.clear();
                 try {
                     callStart = t0;
                     try {
@@ -251,6 +263,10 @@ public class TorrentEngine {
         if (th == null || !th.isValid()) return;
         if (t == AlertType.ADD_TORRENT) {
             String key = keyFor(th);
+            if (key != null) {
+                handles.put(key, th);
+                pausedCache.remove(key);
+            }
             boolean flagged;
             synchronized (this) {
                 JSONObject e = key != null ? registry.optJSONObject(key) : null;
@@ -269,6 +285,7 @@ public class TorrentEngine {
             th.unsetFlags(TorrentFlags.AUTO_MANAGED);
             th.pause();
             String doneKey = keyFor(th);
+            if (doneKey != null) pausedCache.remove(doneKey);
             synchronized (this) {
                 JSONObject e = doneKey != null ? registry.optJSONObject(doneKey) : null;
                 if (e != null) {
@@ -647,7 +664,7 @@ public class TorrentEngine {
         if (!finished && pct >= 1.0) pct = 0.999;
         int rate = st.downloadPayloadRate();
 
-        boolean paused = th.getFlags().and_(TorrentFlags.PAUSED).non_zero();
+        boolean paused = isPaused(hash, th);
         int status;
         switch (st.state()) {
             case CHECKING_FILES:
@@ -711,6 +728,7 @@ public class TorrentEngine {
         for (int i = 0; i < ids.length(); i++) {
             String hash = ids.optString(i).toLowerCase(Locale.US);
             String name;
+            pausedCache.remove(hash);
             synchronized (this) {
                 JSONObject e = registry.optJSONObject(hash);
                 name = e != null ? e.optString("name") : "";
@@ -721,6 +739,7 @@ public class TorrentEngine {
             new File(stateDir, hash + ".torrent").delete();
 
             TorrentHandle th = find(hash);
+            handles.remove(hash);
             if (th != null) {
                 if (deleteData) sm.remove(th, SessionHandle.DELETE_FILES);
                 else sm.remove(th);
@@ -736,6 +755,7 @@ public class TorrentEngine {
         for (int i = 0; i < ids.length(); i++) {
             TorrentHandle th = find(ids.optString(i));
             if (th == null) continue;
+            pausedCache.remove(ids.optString(i).toLowerCase(Locale.US));
             if (start) {
                 synchronized (this) {
                     JSONObject e = registry.optJSONObject(ids.optString(i).toLowerCase(Locale.US));
@@ -795,6 +815,7 @@ public class TorrentEngine {
             th.pause();
             String key = keyFor(th);
             if (key == null) return;
+            pausedCache.remove(key);
             synchronized (this) {
                 JSONObject e = registry.optJSONObject(key);
                 if (e != null) {
@@ -839,9 +860,25 @@ public class TorrentEngine {
         return null;
     }
 
+    private boolean isPaused(String hash, TorrentHandle th) {
+        Boolean c = pausedCache.get(hash);
+        if (c != null) return c;
+        boolean p = th.getFlags().and_(TorrentFlags.PAUSED).non_zero();
+        pausedCache.put(hash, p);
+        return p;
+    }
+
     private TorrentHandle find(String hash) {
+        String key = hash.toLowerCase(Locale.US);
         try {
-            return sm.find(Sha1Hash.parseHex(hash.toLowerCase(Locale.US)));
+            TorrentHandle cached = handles.get(key);
+            if (cached != null) {
+                if (cached.isValid()) return cached;
+                handles.remove(key);
+            }
+            TorrentHandle th = sm.find(Sha1Hash.parseHex(key));
+            if (th != null) handles.put(key, th);
+            return th;
         } catch (Throwable e) {
             return null;
         }
