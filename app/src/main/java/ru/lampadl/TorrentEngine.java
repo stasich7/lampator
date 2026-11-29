@@ -57,6 +57,9 @@ public class TorrentEngine {
     private final java.util.Map<String, Object[]> cache = new java.util.HashMap<>();
     private final java.util.Map<String, Object[]> inflight = new java.util.HashMap<>();
     private volatile long lastSlowLog;
+    private final java.util.concurrent.ConcurrentHashMap<String, JSONObject> snap = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Object snapLock = new Object();
+    private volatile Thread snapThread;
     private final java.util.Set<String> hashNameLogged = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     public TorrentEngine(Context ctx) {
@@ -118,9 +121,58 @@ public class TorrentEngine {
         });
         sm.start();
         restore();
+        startSnapshots();
+    }
+
+    private void startSnapshots() {
+        Thread th = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                long t0 = System.currentTimeMillis();
+                try {
+                    List<String> hashes = keys();
+                    for (String h : hashes) {
+                        if (Thread.currentThread().isInterrupted()) return;
+                        try {
+                            JSONObject e;
+                            synchronized (this) {
+                                JSONObject r = registry.optJSONObject(h);
+                                if (r == null) continue;
+                                e = new JSONObject(r.toString());
+                            }
+                            snap.put(h, describe(h, e, false));
+                        } catch (Throwable ex) {
+                            AppLog.error(TAG, "snapshot " + h, ex);
+                        }
+                    }
+                    snap.keySet().retainAll(new java.util.HashSet<>(hashes));
+                } catch (Throwable ex) {
+                    AppLog.error(TAG, "snapshot pass", ex);
+                }
+                long took = System.currentTimeMillis() - t0;
+                if (took > 3000) slow("slow snapshot pass: " + took + " ms");
+                synchronized (snapLock) {
+                    try {
+                        snapLock.wait(1500);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                }
+            }
+        }, "lampadl-snapshot");
+        th.setDaemon(true);
+        snapThread = th;
+        th.start();
+    }
+
+    private void wakeSnapshots() {
+        synchronized (snapLock) {
+            snapLock.notifyAll();
+        }
     }
 
     public void stop() {
+        Thread st = snapThread;
+        if (st != null) st.interrupt();
         try {
             saveAllResume();
             Thread.sleep(500);
@@ -221,7 +273,10 @@ public class TorrentEngine {
             JSONObject args = req.optJSONObject("arguments");
             if (args == null) args = new JSONObject();
             JSONObject out;
-            if (!method.equals("torrent-get") && !method.equals("session-get")) invalidate();
+            if (!method.equals("torrent-get") && !method.equals("session-get")) {
+                invalidate();
+                wakeSnapshots();
+            }
             switch (method) {
                 case "torrent-add":
                     out = add(args.optString("filename"), args.optString("name"));
@@ -459,6 +514,11 @@ public class TorrentEngine {
         JSONArray list = new JSONArray();
         for (int i = 0; i < hashes.size(); i++) {
             try {
+                if (!files) {
+                    JSONObject d = snap.get(hashes.get(i));
+                    list.put(d != null ? d : placeholderOf(hashes.get(i), entries.get(i)));
+                    continue;
+                }
                 list.put(describe(hashes.get(i), entries.get(i), files));
             } catch (Throwable ex) {
                 AppLog.error(TAG, "describe " + hashes.get(i), ex);
@@ -467,6 +527,30 @@ public class TorrentEngine {
         long took = System.currentTimeMillis() - t0;
         if (took > 500) slow("slow torrent-get: " + took + " ms, torrents=" + hashes.size() + ", files=" + files);
         return new JSONObject().put("torrents", list);
+    }
+
+    private JSONObject placeholderOf(String hash, JSONObject e) throws Exception {
+        String fallback = e.optBoolean("done") || e.optString("title").isEmpty()
+                ? e.optString("name", hash) : e.optString("title");
+        return new JSONObject()
+                .put("id", hash)
+                .put("hashString", hash)
+                .put("addedDate", e.optLong("added") / 1000)
+                .put("error", 0)
+                .put("errorString", "")
+                .put("name", fallback)
+                .put("percentDone", e.optBoolean("done") ? 1 : 0)
+                .put("status", 2)
+                .put("rateDownload", 0)
+                .put("eta", -1)
+                .put("sizeWhenDone", 0)
+                .put("downloadedEver", 0)
+                .put("rateUpload", 0)
+                .put("peersConnected", 0)
+                .put("peersSendingToUs", 0)
+                .put("seedsTotal", -1)
+                .put("peersTotal", -1)
+                .put("files", new JSONArray());
     }
 
     private JSONObject describe(String hash, JSONObject e, boolean wantFiles) throws Exception {
@@ -478,31 +562,20 @@ public class TorrentEngine {
                 .put("errorString", "");
 
         TorrentHandle th = find(hash);
-        if (th == null) {
-            String fallback = e.optBoolean("done") || e.optString("title").isEmpty()
-                    ? e.optString("name", hash) : e.optString("title");
-            return t.put("name", fallback)
-                    .put("percentDone", e.optBoolean("done") ? 1 : 0)
-                    .put("status", 2)
-                    .put("rateDownload", 0)
-                    .put("eta", -1)
-                    .put("sizeWhenDone", 0)
-                    .put("downloadedEver", 0)
-                    .put("rateUpload", 0)
-                    .put("peersConnected", 0)
-                    .put("peersSendingToUs", 0)
-                    .put("seedsTotal", -1)
-                    .put("peersTotal", -1)
-                    .put("files", new JSONArray());
-        }
+        if (th == null) return placeholderOf(hash, e);
 
         long ts0 = System.currentTimeMillis();
         TorrentStatus st = th.status();
         long tsMs = System.currentTimeMillis() - ts0;
         if (tsMs > 500) slow("slow th.status(): " + tsMs + " ms, hash=" + hash);
         boolean meta = st.hasMetadata();
-        String name = st.name();
-        if (name == null || name.isEmpty()) name = e.optString("name", hash);
+        String stName = st.name();
+        boolean stEmpty = stName == null || stName.isEmpty();
+        String name = stEmpty ? e.optString("name", hash) : stName;
+        if (meta && stEmpty && name.matches("(?i)[0-9a-f]{32,64}")) {
+            TorrentInfo ti0 = th.torrentFile();
+            if (ti0 != null && ti0.isValid() && ti0.name() != null && !ti0.name().isEmpty()) name = ti0.name();
+        }
         if (meta && !name.equals(e.optString("name"))) rememberName(hash, name);
         if (name.matches("(?i)[0-9a-f]{32,64}") && hashNameLogged.add(hash)) {
             AppLog.warn(TAG, "hash-like name: hash=" + hash + " meta=" + meta + " st.name='" + st.name() + "' regName='" + e.optString("name") + "' title='" + e.optString("title") + "'");

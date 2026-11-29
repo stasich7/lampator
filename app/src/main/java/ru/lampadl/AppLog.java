@@ -82,11 +82,23 @@ public final class AppLog {
         if (now - lastDump < 60000) return "(дамп потоков уже был меньше минуты назад)";
         lastDump = now;
         StringBuilder sb = new StringBuilder();
+        int skipped = 0;
         for (Map.Entry<Thread, StackTraceElement[]> en : Thread.getAllStackTraces().entrySet()) {
-            sb.append("--- ").append(en.getKey().getName()).append(" [").append(en.getKey().getState()).append("]\n");
             StackTraceElement[] st = en.getValue();
-            for (int i = 0; i < st.length && i < 25; i++) sb.append("    at ").append(st[i]).append('\n');
+            String name = en.getKey().getName().toLowerCase(Locale.US);
+            boolean relevant = name.contains("lampadl") || name.contains("libtorrent");
+            for (int i = 0; i < st.length && !relevant; i++) {
+                String c = st[i].getClassName();
+                if (c.contains("libtorrent4j") || c.contains("ru.lampadl")) relevant = true;
+            }
+            if (!relevant) {
+                skipped++;
+                continue;
+            }
+            sb.append("--- ").append(en.getKey().getName()).append(" [").append(en.getKey().getState()).append("]\n");
+            for (int i = 0; i < st.length && i < 12; i++) sb.append("    at ").append(st[i]).append('\n');
         }
+        sb.append("(пропущено потоков без libtorrent/lampadl: ").append(skipped).append(")\n");
         return sb.toString();
     }
 }

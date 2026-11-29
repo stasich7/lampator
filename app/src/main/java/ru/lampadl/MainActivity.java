@@ -2,7 +2,10 @@ package ru.lampadl;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -78,6 +81,7 @@ public class MainActivity extends Activity {
         buttons.addView(updBtn);
         buttons.addView(logBtn);
         buttons.addView(stop);
+        for (Button b : new Button[]{ok, updBtn, logBtn, stop}) styleButton(b);
         root.addView(buttons);
         upd = text("Версия " + Updater.currentName(this), 14, false, Gravity.CENTER);
         root.addView(upd);
@@ -274,6 +278,32 @@ public class MainActivity extends Activity {
         if (bold) t.setTypeface(t.getTypeface(), Typeface.BOLD);
         t.setPadding(0, dp(4), 0, dp(4));
         return t;
+    }
+
+    private void styleButton(Button b) {
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(Color.parseColor("#33FFFFFF"));
+        normal.setCornerRadius(dp(8));
+        GradientDrawable focused = new GradientDrawable();
+        focused.setColor(Color.parseColor("#FFD600"));
+        focused.setCornerRadius(dp(8));
+        focused.setStroke(dp(4), Color.WHITE);
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_focused}, focused);
+        bg.addState(new int[]{android.R.attr.state_pressed}, focused);
+        bg.addState(new int[]{}, normal);
+        b.setBackground(bg);
+        b.setTextColor(new ColorStateList(
+                new int[][]{{android.R.attr.state_focused}, {android.R.attr.state_pressed}, {}},
+                new int[]{Color.BLACK, Color.BLACK, Color.WHITE}));
+        b.setStateListAnimator(null);
+        b.setFocusable(true);
+        b.setPadding(dp(16), dp(8), dp(16), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(8), dp(4), dp(8), dp(4));
+        b.setLayoutParams(lp);
+        b.setOnFocusChangeListener((v, has) -> v.animate().scaleX(has ? 1.1f : 1f).scaleY(has ? 1.1f : 1f).setDuration(100).start());
     }
 
     private int dp(int v) {
