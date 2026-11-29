@@ -50,7 +50,9 @@ public class TorrentEngine {
     private static final String TAG = "LampaDL";
 
     private final SessionManager sm = new SessionManager();
-    private final File saveDir;
+    private volatile File saveDir;
+    private final File legacyDir;
+    private final File internalDir;
     private final File stateDir;
     private final File registryFile;
     private JSONObject registry;
@@ -69,18 +71,55 @@ public class TorrentEngine {
     private final java.util.Set<String> hashNameLogged = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     public TorrentEngine(Context ctx) {
+        legacyDir = legacyDir(ctx);
+        internalDir = internalDir(ctx);
         saveDir = pickSaveDir(ctx);
         stateDir = new File(ctx.getFilesDir(), "state");
         //noinspection ResultOfMethodCallIgnored
         stateDir.mkdirs();
         //noinspection ResultOfMethodCallIgnored
         saveDir.mkdirs();
+        //noinspection ResultOfMethodCallIgnored
+        legacyDir.mkdirs();
         registryFile = new File(ctx.getFilesDir(), "registry.json");
         registry = loadRegistry();
     }
 
-    /** Папка загрузок: флешка (папка приложения на ней), иначе внутренняя память. */
+    public static File internalDir(Context ctx) {
+        return new File(ctx.getFilesDir(), "LampaDL");
+    }
+
+    public static boolean useInternal(Context ctx) {
+        return ctx.getSharedPreferences("lampadl", Context.MODE_PRIVATE).getBoolean("internal", false);
+    }
+
+    public static void setUseInternal(Context ctx, boolean v) {
+        ctx.getSharedPreferences("lampadl", Context.MODE_PRIVATE).edit().putBoolean("internal", v).apply();
+    }
+
     public static File pickSaveDir(Context ctx) {
+        return useInternal(ctx) ? internalDir(ctx) : legacyDir(ctx);
+    }
+
+    public void setSaveDir(File d) {
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        saveDir = d;
+        freeSpaceCache = -1;
+        wakeSnapshots();
+    }
+
+    private File dirOf(JSONObject e) {
+        String d = e == null ? "" : e.optString("dir", "");
+        return d.isEmpty() ? legacyDir : new File(d);
+    }
+
+    private synchronized File dirFor(String hash) {
+        return dirOf(registry.optJSONObject(hash));
+    }
+
+    /** Папка по умолчанию: флешка (папка приложения на ней), иначе общая память. */
+    public static File legacyDir(Context ctx) {
         File[] dirs = ctx.getExternalFilesDirs(null);
         if (dirs != null) {
             for (File d : dirs) {
@@ -314,16 +353,16 @@ public class TorrentEngine {
                     add_torrent_params p = libtorrent.read_resume_data_ex(
                             Vectors.bytes2byte_vector(Files.readAllBytes(resume.toPath())), ec);
                     if (ec.value() == 0) {
-                        p.setSave_path(saveDir.getAbsolutePath());
+                        p.setSave_path(dirOf(e).getAbsolutePath());
                         sm.swig().async_add_torrent(p);
                         continue;
                     }
                 }
                 File tf = new File(stateDir, hash + ".torrent");
                 if (tf.exists()) {
-                    sm.download(new TorrentInfo(tf), saveDir);
+                    sm.download(new TorrentInfo(tf), dirOf(e));
                 } else if (e != null && e.optString("magnet").length() > 0) {
-                    sm.download(e.optString("magnet"), saveDir, new torrent_flags_t());
+                    sm.download(e.optString("magnet"), dirOf(e), new torrent_flags_t());
                 }
             } catch (Throwable ex) {
                 AppLog.error(TAG, "restore " + hash, ex);
@@ -406,14 +445,18 @@ public class TorrentEngine {
                             .put("name", ti.name())
                             .put("added", System.currentTimeMillis());
                     if (title != null && !title.isEmpty()) entry.put("title", title);
-                    if (ti.totalSize() + SPACE_MARGIN > saveDir.getUsableSpace()) entry.put("nospace", true);
+                    File target = saveDir;
+                    entry.put("dir", target.getAbsolutePath());
+                    //noinspection ResultOfMethodCallIgnored
+                    target.mkdirs();
+                    if (ti.totalSize() + SPACE_MARGIN > target.getUsableSpace()) entry.put("nospace", true);
                     registry.put(hash, entry);
                     saveRegistry();
                 }
             }
             AppLog.warn(TAG, "add torrent-file: hash=" + hash + " dup=" + dup + " torrentName='" + ti.name() + "' title='" + title + "'");
             if (dup) setTitle(hash, title);
-            if (!dup || find(hash) == null) sm.download(ti, saveDir);
+            if (!dup || find(hash) == null) sm.download(ti, dirFor(hash));
             return added(hash, ti.name(), dup);
         }
 
@@ -430,13 +473,17 @@ public class TorrentEngine {
                         .put("magnet", link)
                         .put("added", System.currentTimeMillis());
                 if (title != null && !title.isEmpty()) entry.put("title", title);
+                File target = saveDir;
+                entry.put("dir", target.getAbsolutePath());
+                //noinspection ResultOfMethodCallIgnored
+                target.mkdirs();
                 registry.put(hash, entry);
                 saveRegistry();
             }
         }
         AppLog.warn(TAG, "add magnet: hash=" + hash + " dup=" + dup + " dn='" + p.getName() + "' title='" + title + "'");
         if (dup) setTitle(hash, title);
-        if (!dup || find(hash) == null) sm.download(link, saveDir, new torrent_flags_t());
+        if (!dup || find(hash) == null) sm.download(link, dirFor(hash), new torrent_flags_t());
         return added(hash, name, dup);
     }
 
@@ -728,10 +775,12 @@ public class TorrentEngine {
         for (int i = 0; i < ids.length(); i++) {
             String hash = ids.optString(i).toLowerCase(Locale.US);
             String name;
+            File dir;
             pausedCache.remove(hash);
             synchronized (this) {
                 JSONObject e = registry.optJSONObject(hash);
                 name = e != null ? e.optString("name") : "";
+                dir = dirOf(e);
                 registry.remove(hash);
                 saveRegistry();
             }
@@ -744,7 +793,7 @@ public class TorrentEngine {
                 if (deleteData) sm.remove(th, SessionHandle.DELETE_FILES);
                 else sm.remove(th);
             } else if (deleteData && name.length() > 0 && !name.contains("..") && !name.contains("/")) {
-                deleteRecursive(new File(saveDir, name));
+                deleteRecursive(new File(dir, name));
             }
         }
         return new JSONObject();
@@ -809,7 +858,8 @@ public class TorrentEngine {
             if (st.state() == TorrentStatus.State.CHECKING_FILES
                     || st.state() == TorrentStatus.State.CHECKING_RESUME_DATA) return;
             long need = st.totalWanted() - st.totalWantedDone();
-            long free = saveDir.getUsableSpace();
+            String dk = keyFor(th);
+            long free = (dk != null ? dirFor(dk) : saveDir).getUsableSpace();
             if (need + SPACE_MARGIN <= free) return;
             th.unsetFlags(TorrentFlags.AUTO_MANAGED);
             th.pause();
@@ -833,14 +883,16 @@ public class TorrentEngine {
 
     /** Безопасно превращает путь из URL в файл внутри папки загрузок. */
     public File resolveFile(String relative) {
-        try {
-            File f = new File(saveDir, relative).getCanonicalFile();
-            String root = saveDir.getCanonicalPath() + File.separator;
-            if (!f.getPath().startsWith(root) || !f.isFile()) return null;
-            return f;
-        } catch (Exception e) {
-            return null;
+        File[] roots = new File[]{legacyDir, internalDir, saveDir};
+        for (File base : roots) {
+            try {
+                File f = new File(base, relative).getCanonicalFile();
+                String root = base.getCanonicalPath() + File.separator;
+                if (f.getPath().startsWith(root) && f.isFile()) return f;
+            } catch (Exception ignored) {
+            }
         }
+        return null;
     }
 
     /* ---------------- служебное ---------------- */

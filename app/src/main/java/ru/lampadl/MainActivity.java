@@ -32,7 +32,11 @@ public class MainActivity extends Activity {
     private Button updBtn;
     private Updater.Info pending;
     private boolean busy;
-    private volatile boolean showLog;
+    private volatile int mode;
+    private volatile String testText;
+    private TextView folderView;
+    private Button logBtn;
+    private Button dirBtn;
     private Thread renderThread;
     private volatile String renderResult;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -54,7 +58,9 @@ public class MainActivity extends Activity {
         status = text("Запуск…", 16, false, Gravity.CENTER);
         root.addView(status);
         root.addView(text("Плагин для Lampa:  http://127.0.0.1:" + HttpServer.PORT + "/lampa-dl.js", 15, false, Gravity.CENTER));
-        root.addView(text("Папка: " + TorrentEngine.pickSaveDir(this).getAbsolutePath(), 13, false, Gravity.CENTER));
+        folderView = text("", 13, false, Gravity.CENTER);
+        root.addView(folderView);
+        refreshFolder();
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -71,17 +77,25 @@ public class MainActivity extends Activity {
         updBtn = new Button(this);
         updBtn.setText("Проверить обновление");
         updBtn.setOnClickListener(v -> onUpdateClick());
-        Button logBtn = new Button(this);
+        logBtn = new Button(this);
         logBtn.setText("Лог");
         logBtn.setOnClickListener(v -> {
-            showLog = !showLog;
-            logBtn.setText(showLog ? "Загрузки" : "Лог");
+            mode = mode == 0 ? 1 : 0;
+            logBtn.setText(mode == 0 ? "Лог" : "Загрузки");
         });
+        dirBtn = new Button(this);
+        dirBtn.setOnClickListener(v -> toggleDir());
+        Button testBtn = new Button(this);
+        testBtn.setText("Тест диска");
+        testBtn.setOnClickListener(v -> runDiskTest());
         buttons.addView(ok);
         buttons.addView(updBtn);
+        buttons.addView(dirBtn);
+        buttons.addView(testBtn);
         buttons.addView(logBtn);
         buttons.addView(stop);
-        for (Button b : new Button[]{ok, updBtn, logBtn, stop}) styleButton(b);
+        for (Button b : new Button[]{ok, updBtn, dirBtn, testBtn, logBtn, stop}) styleButton(b);
+        refreshFolder();
         root.addView(buttons);
         upd = text("Версия " + Updater.currentName(this), 14, false, Gravity.CENTER);
         root.addView(upd);
@@ -101,6 +115,34 @@ public class MainActivity extends Activity {
         bg = new Handler(worker.getLooper());
         bg.post(updater);
         checkUpdate();
+    }
+
+    private void refreshFolder() {
+        boolean internal = TorrentEngine.useInternal(this);
+        folderView.setText("Папка для новых загрузок: " + TorrentEngine.pickSaveDir(this).getAbsolutePath());
+        if (dirBtn != null) dirBtn.setText(internal ? "Новые: внутренняя" : "Новые: флешка");
+    }
+
+    private void toggleDir() {
+        TorrentEngine.setUseInternal(this, !TorrentEngine.useInternal(this));
+        TorrentEngine e = DownloadService.engine;
+        if (e != null) e.setSaveDir(TorrentEngine.pickSaveDir(this));
+        refreshFolder();
+    }
+
+    private void runDiskTest() {
+        if (mode == 2 && testText != null && testText.startsWith("Тест диска…")) return;
+        mode = 2;
+        logBtn.setText("Загрузки");
+        testText = "Тест диска… идёт, до нескольких минут.\nПоставь загрузки на паузу, иначе цифры будут занижены.";
+        new Thread(() -> {
+            try {
+                testText = DiskTest.run(this);
+            } catch (Throwable t) {
+                AppLog.error("LampaDL", "disk test", t);
+                testText = "Ошибка теста: " + t;
+            }
+        }, "lampadl-disktest").start();
     }
 
     private void setUpd(String text, String button) {
@@ -182,7 +224,7 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 status.setText(st);
                 status.setTextColor(color);
-                list.setTextSize(TypedValue.COMPLEX_UNIT_SP, showLog ? 12 : 16);
+                list.setTextSize(TypedValue.COMPLEX_UNIT_SP, mode == 0 ? 16 : 12);
                 list.setText(body);
             });
             if (bg != null) bg.postDelayed(this, 2000);
@@ -190,7 +232,8 @@ public class MainActivity extends Activity {
     };
 
     private String safeRender() {
-        if (showLog) return AppLog.tailLines(30);
+        if (mode == 1) return AppLog.tailLines(30);
+        if (mode == 2) return testText != null ? testText : "Тест диска…";
         if (renderThread != null && renderThread.isAlive()) {
             return "Движок не отвечает: запрос завис. Нажми «Лог» — там дамп потоков.";
         }

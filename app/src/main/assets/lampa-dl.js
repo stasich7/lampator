@@ -277,12 +277,8 @@
   }
 
   function play(t, index) {
-    var info = loadMap()[t.hashString];
-    var card = info && info.card;
     var list = videos(t).map(function (f) {
-      var item = { title: f.name.split('/').pop(), url: fileUrl(f.name), torrent_hash: t.hashString };
-      if (card) { item.card = card; item.movie = card; }
-      return item;
+      return { title: f.name.split('/').pop(), url: fileUrl(f.name) };
     });
     if (!list.length) return noty('В раздаче нет видеофайлов');
     watching = { id: t.id, hash: t.hashString, name: t.name, started: Date.now(), left: false };
