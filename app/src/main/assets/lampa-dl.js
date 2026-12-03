@@ -278,7 +278,7 @@
 
   function play(t, index) {
     var list = videos(t).map(function (f) {
-      return { title: f.name.split('/').pop(), url: fileUrl(f.name) };
+      return { title: f.name.split('/').pop(), url: fileUrl(f.name), iptv: true };
     });
     if (!list.length) return noty('В раздаче нет видеофайлов');
     watching = { id: t.id, hash: t.hashString, name: t.name, started: Date.now(), left: false };
