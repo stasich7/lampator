@@ -278,7 +278,11 @@
 
   function play(t, index) {
     var list = videos(t).map(function (f) {
-      return { title: f.name.split('/').pop(), url: fileUrl(f.name), iptv: true };
+      var item = { title: f.name.split('/').pop(), url: fileUrl(f.name), iptv: true };
+      try {
+        item.timeline = Lampa.Timeline.view(Lampa.Utils.hash(t.hashString + '/' + f.name));
+      } catch (e) {}
+      return item;
     });
     if (!list.length) return noty('В раздаче нет видеофайлов');
     watching = { id: t.id, hash: t.hashString, name: t.name, started: Date.now(), left: false };
