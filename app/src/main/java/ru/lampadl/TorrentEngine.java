@@ -303,7 +303,12 @@ public class TorrentEngine {
         if (t == AlertType.ADD_TORRENT) {
             String key = keyFor(th);
             if (key != null) {
-                handles.put(key, th);
+                handles.remove(key);
+                try {
+                    TorrentHandle own = sm.find(Sha1Hash.parseHex(key));
+                    if (own != null) handles.put(key, own);
+                } catch (Throwable ignored) {
+                }
                 pausedCache.remove(key);
             }
             boolean flagged;
