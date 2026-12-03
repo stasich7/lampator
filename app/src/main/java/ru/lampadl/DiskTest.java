@@ -47,6 +47,33 @@ public final class DiskTest {
         return sb.toString();
     }
 
+    private static String bigFile(File base) {
+        long big = 2L * 1024 * 1024 * 1024;
+        File bf = new File(base, "big.bin");
+        try {
+            long free = base.getUsableSpace();
+            if (free < big + 300L * 1024 * 1024) return "  большой файл 2 ГБ: мало места (" + Fmt.size(free) + ")\n";
+            try (RandomAccessFile r = new RandomAccessFile(bf, "rw")) {
+                long c0 = System.nanoTime();
+                r.setLength(big);
+                long createMs = (System.nanoTime() - c0) / 1000000;
+                byte[] blk = new byte[BLOCK];
+                new Random(4).nextBytes(blk);
+                long w0 = System.nanoTime();
+                r.seek(1536L * 1024 * 1024);
+                r.write(blk);
+                r.getFD().sync();
+                long writeMs = (System.nanoTime() - w0) / 1000000;
+                return String.format(Locale.US, "  большой файл 2 ГБ: создание %d мс, запись 16 КБ по смещению 1,5 ГБ %d мс\n", createMs, writeMs);
+            }
+        } catch (Throwable e) {
+            AppLog.error("LampaDL", "big file test " + base, e);
+            return "  большой файл: ошибка " + e + "\n";
+        } finally {
+            bf.delete();
+        }
+    }
+
     private static String testDir(File dir) {
         File base = new File(dir, "disktest");
         File f = new File(base, "t.bin");
@@ -89,6 +116,7 @@ public final class DiskTest {
                 double mb = done * (double) BLOCK / 1048576.0;
                 sb.append(String.format(Locale.US, "  случ. запись 16 КБ: %.1f МБ/с, %.0f оп/с (%d из %d)\n", mb / rs, done / rs, done, RANDOM_OPS));
             }
+            sb.append(bigFile(base));
             return sb.toString();
         } catch (Throwable e) {
             AppLog.error("LampaDL", "disk test " + dir, e);

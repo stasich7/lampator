@@ -1,6 +1,7 @@
 package ru.lampadl;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -17,6 +18,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -37,6 +39,7 @@ public class MainActivity extends Activity {
     private TextView folderView;
     private Button logBtn;
     private Button dirBtn;
+    private Button delBtn;
     private Thread renderThread;
     private volatile String renderResult;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -88,15 +91,23 @@ public class MainActivity extends Activity {
         Button testBtn = new Button(this);
         testBtn.setText("Тест диска");
         testBtn.setOnClickListener(v -> runDiskTest());
+        delBtn = new Button(this);
+        delBtn.setText("Удалить…");
+        delBtn.setOnClickListener(v -> showDeleteDialog());
+        LinearLayout buttons2 = new LinearLayout(this);
+        buttons2.setOrientation(LinearLayout.HORIZONTAL);
+        buttons2.setGravity(Gravity.CENTER);
         buttons.addView(ok);
         buttons.addView(updBtn);
-        buttons.addView(dirBtn);
-        buttons.addView(testBtn);
         buttons.addView(logBtn);
         buttons.addView(stop);
-        for (Button b : new Button[]{ok, updBtn, dirBtn, testBtn, logBtn, stop}) styleButton(b);
+        buttons2.addView(dirBtn);
+        buttons2.addView(testBtn);
+        buttons2.addView(delBtn);
+        for (Button b : new Button[]{ok, updBtn, dirBtn, testBtn, delBtn, logBtn, stop}) styleButton(b);
         refreshFolder();
         root.addView(buttons);
+        root.addView(buttons2);
         upd = text("Версия " + Updater.currentName(this), 14, false, Gravity.CENTER);
         root.addView(upd);
 
@@ -119,7 +130,19 @@ public class MainActivity extends Activity {
 
     private void refreshFolder() {
         boolean internal = TorrentEngine.useInternal(this);
-        folderView.setText("Папка для новых загрузок: " + TorrentEngine.pickSaveDir(this).getAbsolutePath());
+        final String head = "Папка для новых загрузок: " + TorrentEngine.pickSaveDir(this).getAbsolutePath();
+        folderView.setText(head);
+        new Thread(() -> {
+            String free;
+            try {
+                free = "\nСвободно: " + Fmt.size(TorrentEngine.legacyDir(this).getUsableSpace()) + " (флешка/общая) · "
+                        + Fmt.size(TorrentEngine.internalDir(this).getParentFile().getUsableSpace()) + " (внутренняя)";
+            } catch (Throwable e) {
+                free = "";
+            }
+            final String text = head + free;
+            ui.post(() -> folderView.setText(text));
+        }, "lampadl-free").start();
         if (dirBtn != null) dirBtn.setText(internal ? "Новые: внутренняя" : "Новые: флешка");
     }
 
@@ -143,6 +166,83 @@ public class MainActivity extends Activity {
                 testText = "Ошибка теста: " + t;
             }
         }, "lampadl-disktest").start();
+    }
+
+    private void toast(String s) {
+        ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show());
+    }
+
+    private void showDeleteDialog() {
+        new Thread(() -> {
+            try {
+                TorrentEngine e = DownloadService.engine;
+                if (e == null) {
+                    toast("Сервер ещё не запущен");
+                    return;
+                }
+                JSONObject r = e.rpc(new JSONObject().put("method", "torrent-get")
+                        .put("arguments", new JSONObject().put("fields", new JSONArray().put("hashString"))));
+                JSONObject a = r.optJSONObject("arguments");
+                if (a == null) {
+                    toast("Ошибка: " + r.optString("result"));
+                    return;
+                }
+                JSONArray ts = a.getJSONArray("torrents");
+                if (ts.length() == 0) {
+                    toast("Загрузок нет");
+                    return;
+                }
+                final String[] ids = new String[ts.length()];
+                final String[] names = new String[ts.length()];
+                final String[] labels = new String[ts.length() + 1];
+                for (int i = 0; i < ts.length(); i++) {
+                    JSONObject t = ts.getJSONObject(i);
+                    ids[i] = t.optString("hashString");
+                    names[i] = t.optString("name");
+                    double p = t.optDouble("percentDone", 0);
+                    labels[i] = names[i] + "\n" + Fmt.size(t.optLong("downloadedEver")) + " · "
+                            + (p >= 1 ? "готово" : String.format(Locale.US, "%.1f%%", p * 100));
+                }
+                labels[ts.length()] = "Удалить ВСЕ (" + ts.length() + ")";
+                ui.post(() -> new AlertDialog.Builder(this)
+                        .setTitle("Что удалить вместе с файлами?")
+                        .setItems(labels, (d, which) -> {
+                            final boolean all = which == ids.length;
+                            final String what = all ? "ВСЕ " + ids.length + " загрузок" : names[which];
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Удалить вместе с файлами?")
+                                    .setMessage(what + "\n\nФайлы будут удалены без возможности восстановления.")
+                                    .setNegativeButton("Отмена", null)
+                                    .setPositiveButton("Удалить", (d2, w2) -> deleteIds(all ? ids : new String[]{ids[which]}))
+                                    .show();
+                        })
+                        .setNegativeButton("Закрыть", null)
+                        .show());
+            } catch (Throwable t) {
+                AppLog.error("LampaDL", "delete dialog", t);
+                toast("Ошибка: " + t);
+            }
+        }, "lampadl-del-list").start();
+    }
+
+    private void deleteIds(final String[] ids) {
+        new Thread(() -> {
+            try {
+                TorrentEngine e = DownloadService.engine;
+                if (e == null) {
+                    toast("Сервер ещё не запущен");
+                    return;
+                }
+                JSONArray arr = new JSONArray();
+                for (String id : ids) arr.put(id);
+                JSONObject r = e.rpc(new JSONObject().put("method", "torrent-remove")
+                        .put("arguments", new JSONObject().put("ids", arr).put("delete-local-data", true)));
+                toast("success".equals(r.optString("result")) ? "Удалено: " + ids.length : "Ошибка: " + r.optString("result"));
+            } catch (Throwable t) {
+                AppLog.error("LampaDL", "delete", t);
+                toast("Ошибка: " + t);
+            }
+        }, "lampadl-del").start();
     }
 
     private void setUpd(String text, String button) {
